@@ -302,11 +302,13 @@ impl Endpoint {
     }
 
     /// A server on `addr` with a random reset key and default limits.
+    /// On Windows `[::]` takes IPv6 only.
     pub fn server(addr: SocketAddr, tls: Arc<rustls::ServerConfig>) -> io::Result<Self> {
         Self::new(StdSocket::bind(addr)?, default_config(), Some(tls))
     }
 
     /// A client on `addr` (port 0 picks one) with a random reset key.
+    /// On Windows `[::]` takes IPv6 only.
     pub fn client(addr: SocketAddr) -> io::Result<Self> {
         Self::new(StdSocket::bind(addr)?, default_config(), None)
     }

@@ -121,7 +121,7 @@ impl Builder {
         self
     }
 
-    /// The local UDP address, `0.0.0.0:0` by default.
+    /// The local UDP address, `0.0.0.0:0` by default. On Windows `[::]` takes IPv6 only.
     pub fn bind_addr(mut self, addr: SocketAddr) -> Self {
         self.bind_addr = Some(addr);
         self

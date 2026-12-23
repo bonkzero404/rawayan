@@ -1731,8 +1731,9 @@ mod tests {
             ("localhost", false),
             ("localhost", true),
         ] {
-            // Fresh per case, so no earlier session can reach it.
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            // Fresh per case, so no earlier session can reach it. Bound by name, since
+            // Windows takes about 2 s to give up on a refused first address.
+            let listener = TcpListener::bind((host, 0)).await.unwrap();
             let addr = RelayAddr {
                 node_id: relay_key.node_id(),
                 host: host.to_owned(),

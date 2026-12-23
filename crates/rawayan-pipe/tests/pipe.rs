@@ -74,7 +74,8 @@ fn relay(dir: &Path) -> (Kill, String) {
 
 /// The relay with `extra` flags after the defaults.
 fn relay_with(dir: &Path, extra: &[String]) -> (Kill, String) {
-    let bin = Path::new(pipe_bin()).with_file_name("rawayan-relay");
+    let name = format!("rawayan-relay{}", std::env::consts::EXE_SUFFIX);
+    let bin = Path::new(pipe_bin()).with_file_name(name);
     assert!(
         bin.exists(),
         "{} is missing: run cargo build -p rawayan-relay first",

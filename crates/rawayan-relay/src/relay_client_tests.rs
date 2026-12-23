@@ -179,6 +179,8 @@ async fn reflector_replies_follow_the_newest_key() {
     assert_eq!(relay.shared.metrics.reflector_replies.load(Relaxed), 2);
 }
 
+// Not on Windows, where a socket bound to [::] takes IPv6 only.
+#[cfg(not(windows))]
 #[tokio::test]
 async fn reflector_replies_reach_a_dual_stack_socket() {
     let (_relay, relay_addr) = start("").await;
