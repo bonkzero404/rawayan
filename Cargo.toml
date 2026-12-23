@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rawayan",
+    "crates/rawayan-p2p",
+    "crates/rawayan-pipe",
+    "crates/rawayan-proto",
+    "crates/rawayan-relay",
+]
+
+[workspace.package]
+edition = "2024"
+# 1.89 is graviola's floor, and the default build includes graviola (SPEC §16).
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+# Peer-controlled input must never panic the process (DoS).
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+# `AckFrame::new` takes a `Vec` of ranges, and an ACK with one range is the common case.
+single_range_in_vec_init = "allow"
+# Rust 1.89 allows let chains, so clippy asks for two dozen nested conditions to be merged; the nested form stays.
+collapsible_if = "allow"
+
+[profile.release]
+# Integer overflow on peer-derived values must trap, not wrap silently.
+overflow-checks = true

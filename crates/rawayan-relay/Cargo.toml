@@ -1,0 +1,36 @@
+[package]
+name = "rawayan-relay"
+version = "0.1.0"
+description = "Relay, UDP reflector and discovery DNS server for rawayan-p2p"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# Handshake crypto through graviola where the CPU allows it (see rawayan-proto). On by default.
+default = ["graviola"]
+graviola = ["rawayan-p2p/graviola", "rawayan-proto/graviola"]
+# Packet protection through graviola as well.
+graviola-aead = ["graviola", "rawayan-p2p/graviola-aead", "rawayan-proto/graviola-aead"]
+
+[lints]
+workspace = true
+
+[dependencies]
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "pkcs8", "zeroize"] }
+hmac = "0.13"
+httparse = "1.10.1"
+rawayan-p2p = { version = "0.1.0", path = "../rawayan-p2p", default-features = false }
+# `random::OsRandom` for the challenge nonces and the reflector root key.
+rawayan-proto = { version = "0.1.0", path = "../rawayan-proto", default-features = false }
+rustls = { version = "0.23.46", default-features = false, features = ["std"] }
+sha2 = "0.11.0"
+simple-dns = "0.13.0"
+tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+# Default features pull in aws-lc-rs, which deny.toml bans.
+tokio-rustls = { version = "0.26.6", default-features = false }
+zeroize = "1.9.1"
+
+[dev-dependencies]
+# Real endpoints for the relay client tests in `src/relay_client_tests.rs`.
+rawayan = { version = "0.1.0", path = "../rawayan", default-features = false }

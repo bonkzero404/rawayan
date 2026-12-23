@@ -1,0 +1,29 @@
+[package]
+name = "rawayan-interop"
+version = "0.0.0"
+publish = false
+edition = "2024"
+description = "Interop tests against quinn. Kept out of the main workspace because quinn pulls in ring."
+
+[dependencies]
+rawayan = { path = "../crates/rawayan" }
+rawayan-proto = { path = "../crates/rawayan-proto" }
+
+[dev-dependencies]
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+# The version and features quinn already pulls in: GSO and GRO for the rawayan bench driver.
+quinn-udp = { version = "0.5.16", default-features = false, features = ["tracing"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "ring"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
+
+[[bench]]
+name = "udp"
+harness = false
+
+# Matches the main workspace's release profile, so rawayan is measured as shipped.
+[profile.bench.package.rawayan-proto]
+overflow-checks = true
+
+# Separate workspace: ring stays out of the main lockfile.
+[workspace]
+members = ["."]

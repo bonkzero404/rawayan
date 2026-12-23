@@ -1,0 +1,23 @@
+[package]
+name = "rawayan-pipe"
+version = "0.1.0"
+description = "Pipe a TCP service over a rawayan-p2p connection"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# Handshake crypto through graviola where the CPU allows it (see rawayan-proto). On by default.
+default = ["graviola"]
+graviola = ["rawayan/graviola", "rawayan-p2p/graviola"]
+# Packet protection through graviola as well.
+graviola-aead = ["graviola", "rawayan/graviola-aead", "rawayan-p2p/graviola-aead"]
+
+[lints]
+workspace = true
+
+[dependencies]
+rawayan = { version = "0.1.0", path = "../rawayan", default-features = false }
+rawayan-p2p = { version = "0.1.0", path = "../rawayan-p2p", default-features = false }
+tokio = { version = "1.54", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+zeroize = "1.9.1"

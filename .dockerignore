@@ -1,0 +1,4 @@
+.git
+**/target
+fuzz/corpus
+fuzz/artifacts

@@ -1,0 +1,142 @@
+[package]
+name = "rawayan-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rawayan-p2p = { path = "../crates/rawayan-p2p", default-features = false }
+rawayan-proto = { path = "../crates/rawayan-proto", default-features = false, features = ["fuzzing"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std"] }
+
+# graviola is on by default, as in the library; `--no-default-features` fuzzes the RustCrypto code alone (graviola-aead adds packet protection).
+[features]
+default = ["graviola"]
+graviola = ["rawayan-p2p/graviola", "rawayan-proto/graviola"]
+graviola-aead = ["rawayan-proto/graviola-aead"]
+
+# Separate workspace: fuzzing needs nightly and its own profile.
+[workspace]
+members = ["."]
+
+# `cargo fuzz run -O` turns off debug assertions, and with them overflow
+# checks; peer-driven overflow is the main bug class, so keep them on.
+[profile.release]
+debug = 1
+overflow-checks = true
+
+[[bin]]
+name = "packet"
+path = "fuzz_targets/packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "unprotect"
+path = "fuzz_targets/unprotect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "transport_params"
+path = "fuzz_targets/transport_params.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "conn_frames"
+path = "fuzz_targets/conn_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "token"
+path = "fuzz_targets/token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "handshake"
+path = "fuzz_targets/handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "node_id"
+path = "fuzz_targets/node_id.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ws_frame"
+path = "fuzz_targets/ws_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_upgrade"
+path = "fuzz_targets/http_upgrade.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_frame"
+path = "fuzz_targets/relay_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "reflector"
+path = "fuzz_targets/reflector.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stun_reply"
+path = "fuzz_targets/stun_reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns_record"
+path = "fuzz_targets/dns_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns_message"
+path = "fuzz_targets/dns_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "file_name"
+path = "fuzz_targets/file_name.rs"
+test = false
+doc = false
+bench = false

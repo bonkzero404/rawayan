@@ -1,0 +1,39 @@
+# cargo deny check: supply-chain rules from docs/SPEC.md §14.2.
+# Covers the main workspace only; interop/ pulls in ring on purpose and is
+# never shipped.
+
+[graph]
+all-features = true
+
+[advisories]
+# Every RustSec advisory fails the check. An ignore goes here and in
+# .cargo/audit.toml, with its reason.
+ignore = []
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+deny = [
+    # C or assembly crypto and the toolchain that builds it (SPEC §1, §14.2).
+    { crate = "ring" },
+    { crate = "aws-lc-rs" },
+    { crate = "aws-lc-sys" },
+    { crate = "openssl-sys" },
+    { crate = "openssl" },
+    { crate = "cc" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

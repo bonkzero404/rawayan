@@ -1,0 +1,44 @@
+[package]
+name = "rawayan"
+version = "0.1.0"
+description = "QUIC v1 over tokio: one UDP socket, one driver task, many connections"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["graviola"]
+# qlog traces through `EndpointConfig::qlog`.
+qlog = ["rawayan-proto/qlog"]
+# `tracing` spans and events from the protocol core and the socket layer.
+tracing = ["rawayan-proto/tracing", "quinn-udp/tracing"]
+# The allocation count of `cargo bench -p rawayan --bench bulk`.
+alloc-stats = ["dep:stats_alloc"]
+# Handshake crypto through graviola where the CPU allows it (see rawayan-proto). On by default.
+graviola = ["rawayan-proto/graviola"]
+# Packet protection through graviola as well.
+graviola-aead = ["rawayan-proto/graviola-aead"]
+
+[lints]
+workspace = true
+
+[dependencies]
+rawayan-proto = { version = "0.1.0", path = "../rawayan-proto", default-features = false }
+# GSO, GRO, ECN and the don't-fragment bit that path MTU discovery needs.
+quinn-udp = { version = "0.5.16", default-features = false }
+rustls = { version = "0.23.46", default-features = false, features = ["std"] }
+# Counts heap allocations for `--features alloc-stats`; our crates forbid unsafe, so the counting allocator comes from here.
+stats_alloc = { version = "0.1.10", optional = true }
+tokio = { version = "1.54", features = ["net", "rt", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.54", features = ["io-util", "macros", "rt-multi-thread"] }
+
+[[bench]]
+name = "bulk"
+harness = false
+
+# Its tests run with `cargo test`: they check the request sizes the benchmarks rely on.
+[[example]]
+name = "perf"
+test = true
