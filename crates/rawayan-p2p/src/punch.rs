@@ -961,6 +961,8 @@ mod tests {
         sleep(Duration::from_millis(10)).await;
     }
 
+    // Not on macOS: its loopback has only 127.0.0.1, so the other /24s cannot be bound.
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn a_peer_gets_one_probe_round_per_30_s() {
         let (server, _router, raw) = server_and_raw_client().await;

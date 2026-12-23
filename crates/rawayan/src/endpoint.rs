@@ -952,9 +952,22 @@ mod tests {
         })
         .await
         .unwrap();
+        // Counted, not timed: a slow run fires probe timers with nothing lost.
+        let arrived = |from: &crate::Connection, to: &crate::Connection| {
+            // Read first, so a later datagram cannot stand in for a missing one.
+            let received = to.stats().datagrams_received;
+            received == from.stats().datagrams_sent
+        };
+        tokio::time::timeout(limit, async {
+            while !conns.iter().all(|(c, s)| arrived(c, s) && arrived(s, c)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a datagram was sent and never received");
         for (c, s) in &conns {
             for st in [c.stats(), s.stats()] {
-                assert_eq!((st.packets_lost, st.ptos), (0, 0), "{st:?}");
+                assert_eq!(st.packets_lost, 0, "{st:?}");
             }
         }
     }
