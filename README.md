@@ -31,11 +31,11 @@ The code has no `unsafe`, and a panic on a malformed packet counts as a bug: the
 
 ## Install
 
-The crates are not on crates.io yet. Add one as a path or git dependency, with tokio for `rawayan`:
+The crates are not on crates.io yet. Add one as a git dependency, with tokio for `rawayan`:
 
 ```toml
 [dependencies]
-rawayan = { path = "../rawayan/crates/rawayan" }
+rawayan = { git = "https://github.com/bonkzero404/rawayan" }
 tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread"] }
 ```
 
