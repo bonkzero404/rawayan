@@ -10,6 +10,8 @@
 //! to the server from a stranger's address instead of the real client's, so it
 //! opens a second connection. Bit 3 drops the real datagrams that follow, so
 //! timers and loss recovery run. Bits 4-7 advance the clock by 64 ms steps.
+//! A sealed packet for the client carries the real server's source CID, or
+//! another one with bit 2 set.
 //! After each record, every congestion controller must count exactly its
 //! path's packets in flight.
 
@@ -19,6 +21,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use libfuzzer_sys::fuzz_target;
+use rawayan_proto::cid::ConnectionId;
 use rawayan_proto::conn::Connection;
 use rawayan_proto::crypto::{TAG_LEN, initial_secrets, protect};
 use rawayan_proto::endpoint::{ConnectionHandle, DatagramEvent, Endpoint, EndpointConfig};
@@ -33,7 +36,7 @@ const KEY: &[u8] = include_bytes!("../../crates/rawayan-proto/testdata/test_leaf
 const CLIENT: &str = "10.0.0.1:1";
 const SERVER: &str = "10.0.0.2:2";
 const STRANGER: &str = "10.0.0.9:9";
-/// CIDs of the stranger's connection, and the source CID of injected server packets.
+/// CIDs of the stranger's connection, and a source CID the real server does not use.
 const STRANGER_DCID: [u8; 8] = [7; 8];
 const INJECTED_SCID: [u8; 8] = [6; 8];
 
@@ -127,12 +130,32 @@ fn initial(dcid: &[u8], scid: &[u8], pn: u64, plain: &[u8], keys: &DirectionalKe
     p
 }
 
+/// The source CID of the server's first datagram to `client`, if it has a long header.
+fn server_scid(sent: &[(Vec<u8>, SocketAddr)], client: SocketAddr) -> Option<ConnectionId> {
+    let (d, _) = sent.iter().find(|(_, to)| *to == client)?;
+    match decode_partial(d, 8).ok()?.0.header {
+        Header::Long { scid, .. } => Some(scid),
+        _ => None,
+    }
+}
+
 /// A few rounds of real traffic both ways; with `drop`, it is sent and lost.
-fn exchange(client: &mut Side, server: &mut Side, now: Instant, drop: bool) {
+/// `held` is what the server has sent and not yet delivered.
+fn exchange(
+    client: &mut Side,
+    server: &mut Side,
+    now: Instant,
+    drop: bool,
+    held: &mut Vec<(Vec<u8>, SocketAddr)>,
+    sscid: &mut Option<ConnectionId>,
+) {
     for _ in 0..4 {
-        let (mut to_s, mut to_c) = (Vec::new(), Vec::new());
+        let (mut to_s, mut to_c) = (Vec::new(), std::mem::take(held));
         client.pump(now, &mut to_s);
         server.pump(now, &mut to_c);
+        if sscid.is_none() {
+            *sscid = server_scid(&to_c, client.addr);
+        }
         if drop || (to_s.is_empty() && to_c.is_empty()) {
             return;
         }
@@ -182,6 +205,8 @@ fuzz_target!(|data: &[u8]| {
     for (d, _) in first {
         server.receive(now, client.addr, d);
     }
+    // The client drops any source CID but the server's own, learned from what the server sends.
+    let (mut held, mut sscid) = (Vec::new(), None);
 
     // Above the real packet numbers, so injected packets are not dropped as duplicates.
     let mut pn = 64;
@@ -199,7 +224,17 @@ fuzz_target!(|data: &[u8]| {
             let d = if raw {
                 payload.to_vec()
             } else {
-                initial(cscid.as_slice(), &INJECTED_SCID, pn, payload, &to_client)
+                let other = control & 4 != 0;
+                if !other && sscid.is_none() {
+                    // Only a record that needs the server's CID makes it send this early.
+                    server.pump(now, &mut held);
+                    sscid = server_scid(&held, client.addr);
+                }
+                let scid = match &sscid {
+                    Some(s) if !other => s.as_slice(),
+                    _ => &INJECTED_SCID[..],
+                };
+                initial(cscid.as_slice(), scid, pn, payload, &to_client)
             };
             client.receive(now, server.addr, d);
         } else if control & 4 != 0 {
@@ -218,7 +253,8 @@ fuzz_target!(|data: &[u8]| {
             server.receive(now, client.addr, d);
         }
         pn += 1;
-        exchange(&mut client, &mut server, now, control & 8 != 0);
+        let drop = control & 8 != 0;
+        exchange(&mut client, &mut server, now, drop, &mut held, &mut sscid);
         for c in client.conns.values().chain(server.conns.values()) {
             c.fuzz_check_flight();
         }

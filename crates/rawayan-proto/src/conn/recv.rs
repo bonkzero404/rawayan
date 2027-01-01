@@ -263,6 +263,12 @@ impl Connection {
             PacketHeader::Long { .. } => return Received::Dropped,
             PacketHeader::Short { .. } => (SpaceId::Data, PacketKind::OneRtt),
         };
+        // RFC 9000 §7.2: the peer's first Initial fixes its Source CID.
+        if let PacketHeader::Long { scid, .. } = header {
+            if self.peer_initial_scid.is_some_and(|s| s != scid) {
+                return Received::Dropped;
+            }
+        }
         if id == SpaceId::Initial && self.side == Side::Server && datagram_len < MIN_INITIAL_SIZE {
             return Received::Dropped;
         }
@@ -363,11 +369,20 @@ impl Connection {
             self.rotate_keys();
         }
         let mut first_in_phase = false;
-        if let (Some(k), SpaceId::Data, false, false) =
-            (&mut self.one_rtt, id, zero, matches!(which, Which::Prev))
-        {
-            first_in_phase = k.first_rx_in_phase.is_none();
-            k.first_rx_in_phase = Some(k.first_rx_in_phase.map_or(pn, |f| f.min(pn)));
+        if let (Some(k), SpaceId::Data, false) = (&mut self.one_rtt, id, zero) {
+            if matches!(which, Which::Prev) {
+                k.old_largest = k.old_largest.max(Some(pn));
+            } else if k.old_largest.is_some_and(|l| pn < l) {
+                // RFC 9001 §6.4. An older-key packet numbered above a newer-key one that came
+                // first never gets here: it is tried with newer keys, fails and is dropped.
+                let code = TransportErrorCode::KEY_UPDATE_ERROR;
+                let e = TransportError::new(code, "newer keys on a lower packet number");
+                self.close_with_error(now, e);
+                return Received::Processed;
+            } else {
+                first_in_phase = k.first_rx_in_phase.is_none();
+                k.first_rx_in_phase = Some(k.first_rx_in_phase.map_or(pn, |f| f.min(pn)));
+            }
         }
         if first_in_phase {
             let discard = now + self.pto() * 3;

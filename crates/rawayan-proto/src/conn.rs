@@ -309,7 +309,7 @@ pub enum ConnectionError {
         /// Reason phrase, as the peer sent it: not validated as UTF-8.
         reason: Vec<u8>,
     },
-    /// We closed the connection because the peer broke the protocol.
+    /// We closed the connection: the peer broke the protocol, or our packet numbers ran out.
     Local(TransportError),
     /// The application called [`Connection::close`].
     LocallyClosed,
@@ -1041,6 +1041,8 @@ struct OneRtt {
     /// Previous read key and its discard time, unset until a packet decrypts under the new key (RFC 9001 §6.1).
     prev_remote: Option<(Box<dyn quic::PacketKey>, Option<Instant>)>,
     first_rx_in_phase: Option<u64>,
+    /// Largest packet number opened with keys older than the current ones.
+    old_largest: Option<u64>,
     first_tx_in_phase: u64,
     tx_phase_acked: bool,
     sent_in_phase: u64,

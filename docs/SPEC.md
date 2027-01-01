@@ -173,7 +173,8 @@ Signatures: Ed25519 MUST (`ed25519-dalek`). ECDSA P-256 SHOULD.
 - Key update:
   - Initiated automatically at 2^22 packets for AES-GCM.
   - Old keys are retained for 3×PTO.
-  - A second key update before the first is acknowledged is a `KEY_UPDATE_ERROR`.
+  - A packet under newer keys numbered below one opened with older keys is a `KEY_UPDATE_ERROR` (RFC 9001 §6.4). An older-key packet numbered above a newer-key one already received is tried with the newer keys, fails and is dropped.
+  - Two peer updates in a row without waiting for an ACK are accepted; RFC 9001 §6.2 makes that error optional.
 - Packets that fail decryption are dropped silently and counted toward the integrity limit.
 - Key material is zeroized on drop (`zeroize`).
 - Stateless reset tokens MUST be compared in constant time (`conn::ct_eq`). Retry, NEW_TOKEN and Retry integrity tags are checked by the AEAD crates, which compare tags in constant time.
@@ -188,6 +189,7 @@ Signatures: Ed25519 MUST (`ed25519-dalek`). ECDSA P-256 SHOULD.
 - Key exchange checks peer input beyond the crates: an all-zero X25519 shared secret and compressed P-256 points are rejected (RFC 8446 §7.4.2, §4.2.8.2).
 - Peer certificates verify with ECDSA P-256 and P-384, Ed25519, and RSA PKCS#1 v1.5 and PSS (keys of at least 2048 bits). Our own certificate keys may be ECDSA P-256 or P-384 or Ed25519; RSA private keys are refused, so RSA code only ever handles public keys and the Marvin attack (RUSTSEC-2023-0071) cannot be reached. Signing keys report their public key, so a certificate whose key does not match is refused when the config is built.
 - Checks that need connection IDs (RFC 9000 §7.3: `initial_source_connection_id`, `original_destination_connection_id`, `retry_source_connection_id` must match the packets) run in the connection layer.
+- A long-header packet whose Source CID differs from the one in the peer's first Initial is dropped (RFC 9000 §7.2).
 - TLS 1.3 only. ALPN is REQUIRED.
 - A server drops 1-RTT packets until the handshake is complete, because the client is unauthenticated until its Finished (RFC 9001 §5.7).
 - New CRYPTO data at a level the handshake has left (Initial once Handshake keys exist, Handshake once the handshake is complete) is a `PROTOCOL_VIOLATION` (RFC 9001 §4.1.3).
@@ -232,6 +234,7 @@ Signatures: Ed25519 MUST (`ed25519-dalek`). ECDSA P-256 SHOULD.
 - Three packet number spaces: Initial, Handshake, Application. Each has its own PNs, ACKs, and keys.
 - Clients MUST pad datagrams carrying Initial packets to ≥ 1200 bytes. Servers drop smaller Initials.
 - Anti-amplification: before the address is validated, a server MUST NOT send more than 3× the bytes it received. When the allowance left is too small for a padded Initial, the datagram leaves the Initial out and still carries a Handshake probe; the Initial's probe stays pending until the client's next bytes make room.
+- A sender whose next packet number in any space reaches 2^62-1 closes without sending CONNECTION_CLOSE or any later packet (RFC 9000 §12.3). The application sees a local `INTERNAL_ERROR`.
 - Initial keys are discarded when Handshake starts. Handshake keys are discarded once the handshake is confirmed (HANDSHAKE_DONE).
 - ACK:
   - Send an ACK every 2 ack-eliciting packets, or after `max_ack_delay`.
@@ -701,6 +704,8 @@ For a change to protocol code:
 | Fragmented reassembly | Chunks past the first two per stream capped per connection window; over the cap closes the connection |
 | Malicious relay | End-to-end encrypted payloads, identity verified through NodeId (§14.4) |
 | Peer key compromise | Out of scope; applications handle rotation |
+
+Known limit (RFC 9000 §21.2): Initial packets are not authenticated against an on-path attacker, who can make a handshake time out.
 
 ### 14.4 P2P threat model
 

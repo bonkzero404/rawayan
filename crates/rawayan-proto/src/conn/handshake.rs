@@ -25,6 +25,7 @@ impl Connection {
                         phase: false,
                         prev_remote: None,
                         first_rx_in_phase: None,
+                        old_largest: None,
                         first_tx_in_phase: self.spaces[SpaceId::Data].next_pn,
                         tx_phase_acked: false,
                         sent_in_phase: 0,
@@ -381,7 +382,10 @@ impl Connection {
     pub(super) fn rotate_keys(&mut self) {
         #[cfg(feature = "tracing")]
         tracing::debug!("key update");
-        let next_pn = self.spaces[SpaceId::Data].next_pn;
+        let space = &self.spaces[SpaceId::Data];
+        let next_pn = space.next_pn;
+        // Everything received so far was opened with keys that are about to be old.
+        let largest = space.largest_received.map(|(pn, _)| pn);
         let (Some(k), Some(keys)) = (&mut self.one_rtt, &mut self.spaces[SpaceId::Data].keys)
         else {
             return;
@@ -392,6 +396,7 @@ impl Connection {
         k.prev_remote = Some((old_remote, None));
         k.phase = !k.phase;
         k.first_rx_in_phase = None;
+        k.old_largest = largest;
         k.first_tx_in_phase = next_pn;
         k.tx_phase_acked = false;
         k.sent_in_phase = 0;

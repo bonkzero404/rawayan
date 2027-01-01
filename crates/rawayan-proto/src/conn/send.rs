@@ -271,7 +271,9 @@ impl Connection {
             self.close_pending = false;
             self.close_sent_at = Some(now);
         }
-        if buf.len() == start {
+        // Nothing written, or a space ran out of packet numbers on the way: nothing leaves.
+        if buf.len() == start || self.state == State::Drained {
+            buf.truncate(start);
             return None;
         }
         if sent_handshake && self.side == Side::Client {
@@ -281,6 +283,18 @@ impl Connection {
         let len = buf.len() - start;
         self.bytes_sent += len as u64;
         Some((len, one_rtt, None))
+    }
+
+    /// Ends the connection without a CONNECTION_CLOSE or any later packet (RFC 9000 §12.3).
+    #[cold]
+    fn out_of_packet_numbers(&mut self) {
+        if !self.is_closed() {
+            let code = TransportErrorCode::INTERNAL_ERROR;
+            let e = TransportError::new(code, "packet numbers exhausted");
+            self.events
+                .push_back(Event::ConnectionLost(ConnectionError::Local(e)));
+        }
+        self.drain_now();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -300,6 +314,11 @@ impl Connection {
             self.spaces[id].next_pn += 1;
         }
         let pn = self.spaces[id].next_pn;
+        // RFC 9000 §12.3: this one compare covers every space and kind of packet.
+        if pn >= VARINT_MAX {
+            self.out_of_packet_numbers();
+            return false;
+        }
         let pn_len = packet_number_len(pn, self.spaces[id].largest_acked);
         let dcid = match probe {
             Probe::OffPath { dcid, .. } => dcid,

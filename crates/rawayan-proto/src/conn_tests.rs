@@ -573,6 +573,85 @@ fn a_client_discards_a_server_initial_with_a_token() {
     assert_eq!(p.client.lost_reason(), None);
 }
 
+/// A 1200-byte packet of space `id` numbered `pn` carrying `frame`, in key phase 0.
+fn sealed(
+    id: SpaceId,
+    (dcid, scid): (ConnectionId, ConnectionId),
+    pn: u64,
+    frame: Frame<'_>,
+    keys: &DirectionalKeys,
+) -> Vec<u8> {
+    let mut pkt = match id {
+        SpaceId::Initial => vec![0xc3, 0, 0, 0, 1],
+        SpaceId::Handshake => vec![0xe3, 0, 0, 0, 1],
+        SpaceId::Data => vec![0x43],
+    };
+    if id == SpaceId::Data {
+        pkt.extend_from_slice(dcid.as_slice());
+    } else {
+        for cid in [dcid, scid] {
+            pkt.push(cid.len() as u8);
+            pkt.extend_from_slice(cid.as_slice());
+        }
+        if id == SpaceId::Initial {
+            pkt.push(0);
+        }
+        // The Length field: everything after it, in a two-byte varint.
+        let length = 1200 - pkt.len() - 2;
+        pkt.extend_from_slice(&(0x4000 | length as u16).to_be_bytes());
+    }
+    let pn_offset = pkt.len();
+    // Only the low 32 bits go on the wire.
+    pkt.extend_from_slice(&(pn as u32).to_be_bytes());
+    frame.encode(&mut pkt);
+    pkt.resize(1200, 0);
+    crate::crypto::protect(&mut pkt, pn_offset, pn, keys).unwrap();
+    pkt
+}
+
+#[test]
+fn long_packets_from_another_source_cid_are_dropped() {
+    let other = ConnectionId::new(&[9; 8]).unwrap();
+    for (to_client, id) in [
+        (true, SpaceId::Initial),
+        (true, SpaceId::Handshake),
+        (false, SpaceId::Initial),
+    ] {
+        let mut p = Pair::new();
+        p.run(LATENCY);
+        // The client has the server's flight but has sent nothing since, so it holds both key sets.
+        if to_client {
+            let (now, from) = (p.now, p.server.addr);
+            for (_, mut d, _) in std::mem::take(&mut p.to_client) {
+                p.client.conn().handle_datagram(now, from, &mut d);
+            }
+        }
+        let now = p.now;
+        let (to, from) = if to_client {
+            (&mut p.client, p.server.addr)
+        } else {
+            (&mut p.server, p.client.addr)
+        };
+        let c = to.conn();
+        let (dcid, real) = (c.local_cids.issued[&0], c.peer_initial_scid.unwrap());
+        let seal = |c: &Connection, scid| {
+            let close = Frame::ConnectionClose {
+                error_code: 0,
+                frame_type: Some(0),
+                reason: &[],
+            };
+            let keys = &c.spaces[id].keys.as_ref().unwrap().remote;
+            sealed(id, (dcid, scid), 64, close, keys)
+        };
+        let mut forged = seal(c, other);
+        c.handle_datagram(now, from, &mut forged);
+        assert!(!c.is_closed(), "client {to_client}, {id:?}");
+        let mut genuine = seal(c, real);
+        c.handle_datagram(now, from, &mut genuine);
+        assert!(c.is_closed(), "client {to_client}, {id:?}");
+    }
+}
+
 #[test]
 fn version_negotiation_is_rate_limited() {
     let mut p = Pair::with(|c| c.max_resets_per_second = 2, client_tls(ALPN));
@@ -842,6 +921,102 @@ fn old_read_keys_outlive_a_lost_key_update() {
     }
     assert!(read == data);
     assert!(p.client.lost_reason().is_none() && p.server.lost_reason().is_none());
+}
+
+/// The client's next 1-RTT datagram, a PING numbered `pn`.
+fn client_ping(p: &mut Pair, pn: u64) -> Vec<u8> {
+    let now = p.now;
+    let c = p.client.conn();
+    c.spaces[SpaceId::Data].next_pn = pn;
+    c.ping();
+    let mut d = Vec::new();
+    c.poll_transmit(now, &mut d).unwrap();
+    d
+}
+
+#[test]
+fn newer_keys_on_a_lower_packet_number_are_a_key_update_error() {
+    // `old` uses older keys; `below` and `above` use newer ones, on either side of its number.
+    for (server_updates, order) in [false, true]
+        .into_iter()
+        .flat_map(|s| (0..3).map(move |o| (s, o)))
+    {
+        let mut p = Pair::new();
+        p.run(Duration::from_secs(1));
+        p.client.conn().ping();
+        p.run(Duration::from_millis(100));
+        let (now, from) = (p.now, p.client.addr);
+        // Above the packet number the client skips after its handshake.
+        let low = p.client.conn().spaces[SpaceId::Data].next_pn + 200;
+        let old = client_ping(&mut p, low + 1);
+        if server_updates {
+            assert!(p.server.conn().force_key_update(now));
+            p.server.conn().ping();
+            let mut d = Vec::new();
+            p.server.conn().poll_transmit(now, &mut d).unwrap();
+            let server = p.server.addr;
+            p.client.conn().handle_datagram(now, server, &mut d);
+        } else {
+            assert!(p.client.conn().force_key_update(now));
+        }
+        let below = client_ping(&mut p, low);
+        let above = client_ping(&mut p, low + 2);
+        let first: &[&Vec<u8>] = match order {
+            0 => &[&old],
+            1 => &[&old, &above],
+            _ => &[&above, &old],
+        };
+        let case = format!("server updates {server_updates}, order {order}");
+        let s = p.server.conn();
+        for d in first {
+            s.handle_datagram(now, from, &mut (*d).clone());
+            assert!(!s.is_closed(), "{case}");
+        }
+        // A copy that fails authentication closes nothing.
+        let mut forged = below.clone();
+        *forged.last_mut().unwrap() ^= 1;
+        s.handle_datagram(now, from, &mut forged);
+        assert!(!s.is_closed(), "{case}");
+        s.handle_datagram(now, from, &mut below.clone());
+        assert_eq!(
+            local_error(s),
+            Some(TransportErrorCode::KEY_UPDATE_ERROR),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn honest_key_updates_survive_reordering_and_loss() {
+    use crate::frame::Dir;
+    let mut p = Pair::new();
+    p.run(Duration::from_secs(1));
+    p.drop_to_server = lossy(1, 30);
+    p.drop_to_client = lossy(2, 30);
+    let mut r = TestRandom::new(3);
+    let id = p.client.conn().streams().open(Dir::Bidi).unwrap();
+    let chunk = [0x5a; 4 << 10];
+    let mut updates = [0, 0];
+    for _ in 0..4000 {
+        let now = p.now;
+        for (peer, n) in [&mut p.client, &mut p.server].into_iter().zip(&mut updates) {
+            let c = peer.conn();
+            // The server's calls fail until the stream reaches it.
+            let _ = c.streams().write(id, &chunk);
+            while let Ok(Some(_)) = c.streams().read(id) {}
+            if r.next_u64().is_multiple_of(4) && c.force_key_update(now) {
+                *n += 1;
+            }
+        }
+        p.run(Duration::from_millis(1));
+        reorder(&mut p.to_server, &mut r);
+        reorder(&mut p.to_client, &mut r);
+        assert_eq!(
+            (p.client.lost_reason(), p.server.lost_reason()),
+            (None, None)
+        );
+    }
+    assert!(updates.iter().all(|&n| n > 20), "{updates:?}");
 }
 
 #[test]
@@ -1331,14 +1506,15 @@ fn forgotten_ack_ranges_still_count_as_received() {
     assert!(!c.is_duplicate(SpaceId::Data, base + 2 * (MAX_ACK_RANGES as u64 + 10)));
 }
 
-/// Puts the server's largest received number in `id` at `largest`, then delivers an authentic client PING numbered `pn`.
+/// Puts the server's largest received number in `id` at `largest`, then delivers an authentic client PING
+/// numbered `pn`, sealed by hand because the client's send path stops below 2^62-1.
 fn ping_numbered(p: &mut Pair, id: SpaceId, largest: u64, pn: u64) {
     let now = p.now;
     let c = p.client.conn();
-    c.spaces[id].next_pn = pn;
-    c.spaces[id].pending.ping = true;
-    let mut datagram = Vec::new();
-    c.poll_transmit(now, &mut datagram).unwrap();
+    let cids = (c.remote_cids.active(), c.local_cids.issued[&0]);
+    let keys = &c.spaces[id].keys.as_ref().unwrap().local;
+    let mut datagram = sealed(id, cids, pn, Frame::Ping, keys);
+    c.spaces[id].next_pn = pn + 1;
     let from = p.client.addr;
     let s = p.server.conn();
     while s.poll_transmit(now, &mut Vec::new()).is_some() {}
@@ -1403,6 +1579,62 @@ fn packet_number_varint_max_is_accepted_and_acknowledged() {
     c.handle_datagram(later, from, &mut ack);
     assert_eq!(c.spaces[SpaceId::Data].largest_acked, Some(VARINT_MAX));
     assert!(!c.is_closed());
+}
+
+#[test]
+fn a_space_out_of_packet_numbers_closes_without_sending() {
+    for (id, closing) in [
+        (SpaceId::Initial, false),
+        (SpaceId::Handshake, false),
+        (SpaceId::Data, false),
+        (SpaceId::Data, true),
+    ] {
+        let mut p = Pair::new();
+        match id {
+            SpaceId::Initial => {}
+            SpaceId::Handshake => {
+                p.run(LATENCY);
+                let (now, from) = (p.now, p.server.addr);
+                for (_, mut d, _) in std::mem::take(&mut p.to_client) {
+                    p.client.conn().handle_datagram(now, from, &mut d);
+                }
+            }
+            SpaceId::Data => p.run(Duration::from_secs(1)),
+        }
+        let now = p.now;
+        let c = p.client.conn();
+        while c.poll_event().is_some() {}
+        if closing {
+            c.close(now, 7, b"bye");
+            while c.poll_event().is_some() {}
+        }
+        c.ping();
+        c.spaces[id].next_pn = VARINT_MAX;
+        let mut d = Vec::new();
+        // Not even an Initial built ahead of the Handshake packet in the same datagram.
+        assert!(c.poll_transmit(now, &mut d).is_none(), "{id:?}");
+        assert!(d.is_empty(), "{id:?}");
+        assert!(c.is_drained(), "{id:?}, closing {closing}");
+        assert_eq!(c.poll_timeout(), None);
+        let lost = (!closing).then_some(TransportErrorCode::INTERNAL_ERROR);
+        assert_eq!(local_error(c), lost, "{id:?}, closing {closing}");
+    }
+}
+
+#[test]
+fn the_last_packet_number_below_the_limit_is_still_sent() {
+    let mut p = Pair::new();
+    p.run(Duration::from_secs(1));
+    let now = p.now;
+    let c = p.client.conn();
+    c.spaces[SpaceId::Data].next_pn = VARINT_MAX - 1;
+    c.ping();
+    let mut d = Vec::new();
+    assert!(c.poll_transmit(now, &mut d).is_some());
+    assert!(!c.is_closed());
+    c.ping();
+    assert!(c.poll_transmit(now, &mut d).is_none());
+    assert!(c.is_drained());
 }
 
 #[test]
@@ -3552,6 +3784,42 @@ fn client_rejects_a_preferred_address_from_a_zero_length_cid() {
     });
     let e = c.check_peer_params(params).unwrap_err();
     assert_eq!(e.code, TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
+}
+
+#[test]
+fn transport_parameters_with_a_wrong_connection_id_are_refused() {
+    type Tamper = fn(&mut TransportParameters, Option<ConnectionId>);
+    let isc: Tamper = |t, v| t.initial_source_connection_id = v;
+    let odcid: Tamper = |t, v| t.original_destination_connection_id = v;
+    let rscid: Tamper = |t, v| t.retry_source_connection_id = v;
+    let wrong = ConnectionId::new(&[9; 8]);
+    let mismatch = TransportErrorCode::PROTOCOL_VIOLATION;
+    let missing = TransportErrorCode::TRANSPORT_PARAMETER_ERROR;
+    // (client checks, after a Retry, field, value, error)
+    for (case, (client, retry, tamper, value, code)) in [
+        (true, false, isc, wrong, mismatch),
+        (false, false, isc, wrong, mismatch),
+        (true, false, odcid, wrong, mismatch),
+        (true, false, rscid, wrong, mismatch),
+        (true, true, rscid, wrong, mismatch),
+        (true, true, rscid, None, mismatch),
+        (true, false, isc, None, missing),
+        (false, false, isc, None, missing),
+        (true, false, odcid, None, missing),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut p = Pair::with(|c| c.require_retry = retry, client_tls(ALPN));
+        p.run(Duration::from_secs(1));
+        let side = if client { &mut p.client } else { &mut p.server };
+        let c = side.conn();
+        let mut params = c.peer_params.clone().unwrap();
+        assert!(c.check_peer_params(params.clone()).is_ok(), "case {case}");
+        tamper(&mut params, value);
+        let e = c.check_peer_params(params).unwrap_err();
+        assert_eq!(e.code, code, "case {case}");
+    }
 }
 
 #[test]
