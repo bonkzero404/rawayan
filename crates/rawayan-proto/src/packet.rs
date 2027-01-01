@@ -220,13 +220,13 @@ fn v1_cid(b: &[u8]) -> Result<ConnectionId, DecodeError> {
 /// Recovers a full packet number from its truncated form (RFC 9000 A.3).
 /// `largest_pn` is the largest successfully processed in this space.
 pub fn decode_packet_number(largest_pn: Option<u64>, truncated: u64, pn_len: usize) -> u64 {
-    let expected = largest_pn.map_or(0, |l| l + 1);
+    let expected = largest_pn.map_or(0, |l| l.saturating_add(1));
     let win = 1u64 << (8 * pn_len.clamp(1, 4));
     let hwin = win / 2;
     let candidate = (expected & !(win - 1)) | truncated;
-    if candidate + hwin <= expected && candidate < (1 << 62) - win {
+    if candidate.saturating_add(hwin) <= expected && candidate < (1 << 62) - win {
         candidate + win
-    } else if candidate > expected + hwin && candidate >= win {
+    } else if candidate > expected.saturating_add(hwin) && candidate >= win {
         candidate - win
     } else {
         candidate
@@ -386,6 +386,16 @@ mod tests {
         assert_eq!(decode_packet_number(Some(0xff), 0x00, 1), 0x100);
         assert_eq!(decode_packet_number(Some(0x100), 0xff, 1), 0xff);
         assert_eq!(decode_packet_number(None, 0, 1), 0);
+    }
+
+    // The function is `pub`, so a caller may pass numbers no packet can carry.
+    #[test]
+    fn pn_decode_never_overflows() {
+        for len in 1..=4 {
+            for truncated in [0, u64::from(u32::MAX), u64::MAX] {
+                let _ = decode_packet_number(Some(u64::MAX), truncated, len);
+            }
+        }
     }
 
     // RFC 9000 Appendix A.2 examples.

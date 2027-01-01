@@ -1331,6 +1331,80 @@ fn forgotten_ack_ranges_still_count_as_received() {
     assert!(!c.is_duplicate(SpaceId::Data, base + 2 * (MAX_ACK_RANGES as u64 + 10)));
 }
 
+/// Puts the server's largest received number in `id` at `largest`, then delivers an authentic client PING numbered `pn`.
+fn ping_numbered(p: &mut Pair, id: SpaceId, largest: u64, pn: u64) {
+    let now = p.now;
+    let c = p.client.conn();
+    c.spaces[id].next_pn = pn;
+    c.spaces[id].pending.ping = true;
+    let mut datagram = Vec::new();
+    c.poll_transmit(now, &mut datagram).unwrap();
+    let from = p.client.addr;
+    let s = p.server.conn();
+    while s.poll_transmit(now, &mut Vec::new()).is_some() {}
+    let space = &mut s.spaces[id];
+    space.largest_received = Some((largest, now));
+    space.received.insert_one(largest);
+    s.handle_datagram(now, from, &mut datagram);
+}
+
+/// Sends and runs timers 100 ms on, after which none may still be due.
+fn assert_timers_clear(c: &mut Connection, now: Instant) {
+    let later = now + Duration::from_millis(100);
+    if c.poll_timeout().is_some_and(|t| t <= later) {
+        c.handle_timeout(later);
+    }
+    while c.poll_transmit(later, &mut Vec::new()).is_some() {}
+    let next = c.poll_timeout();
+    assert!(next.is_none_or(|t| t > later), "a timer stays in the past");
+}
+
+#[test]
+fn a_packet_number_above_varint_max_closes_the_connection() {
+    let mut p = Pair::new();
+    p.run(Duration::from_secs(1));
+    ping_numbered(&mut p, SpaceId::Data, VARINT_MAX, VARINT_MAX + 1);
+    let now = p.now;
+    let s = p.server.conn();
+    assert_timers_clear(s, now);
+    assert_eq!(local_error(s), Some(TransportErrorCode::PROTOCOL_VIOLATION));
+}
+
+#[test]
+fn an_initial_numbered_above_varint_max_closes_the_connection() {
+    let mut p = Pair::new();
+    p.drop_to_client = Box::new(|_| true);
+    p.run(LATENCY);
+    assert!(p.server.conn().is_handshaking());
+    ping_numbered(&mut p, SpaceId::Initial, VARINT_MAX, VARINT_MAX + 1);
+    let now = p.now;
+    let s = p.server.conn();
+    assert_timers_clear(s, now);
+    assert_eq!(local_error(s), Some(TransportErrorCode::PROTOCOL_VIOLATION));
+}
+
+#[test]
+fn packet_number_varint_max_is_accepted_and_acknowledged() {
+    let mut p = Pair::new();
+    p.run(Duration::from_secs(1));
+    ping_numbered(&mut p, SpaceId::Data, VARINT_MAX - 1, VARINT_MAX);
+    let later = p.now + Duration::from_millis(100);
+    let from = p.server.addr;
+    let s = p.server.conn();
+    assert_eq!(
+        s.spaces[SpaceId::Data].largest_received.unwrap().0,
+        VARINT_MAX
+    );
+    s.handle_timeout(later);
+    let mut ack = Vec::new();
+    s.poll_transmit(later, &mut ack).expect("an ACK is owed");
+    assert_eq!(s.spaces[SpaceId::Data].unacked_eliciting, 0);
+    let c = p.client.conn();
+    c.handle_datagram(later, from, &mut ack);
+    assert_eq!(c.spaces[SpaceId::Data].largest_acked, Some(VARINT_MAX));
+    assert!(!c.is_closed());
+}
+
 #[test]
 fn crypto_data_after_its_level_ended_is_rejected() {
     let mut p = Pair::new();

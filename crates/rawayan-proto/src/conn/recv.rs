@@ -350,6 +350,11 @@ impl Connection {
             }
             Err(CryptoError::Malformed) => return Received::Dropped,
         };
+        // RFC 9000 §12.3. Checked after the AEAD, so a packet that fails authentication cannot close us.
+        if pn > VARINT_MAX {
+            self.close_with_error(now, TransportError::protocol("packet number above 2^62-1"));
+            return Received::Processed;
+        }
         if self.is_duplicate(id, pn) {
             return Received::Dropped;
         }
@@ -587,7 +592,7 @@ impl Connection {
             space.largest_received = Some((pn, now));
         }
         if ack_eliciting {
-            space.unacked_eliciting += 1;
+            space.unacked_eliciting = space.unacked_eliciting.saturating_add(1);
             if id != SpaceId::Data || out_of_order || ce || space.unacked_eliciting >= 2 {
                 space.ack_immediately = true;
             } else if space.ack_deadline.is_none() {
