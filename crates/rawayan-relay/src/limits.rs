@@ -21,7 +21,7 @@ const MIN_EVICT_AGE: Duration = Duration::from_millis(500);
 pub(crate) enum Refused {
     /// TCP connections from the address or /64, or from the IPv6 /48.
     Conns,
-    /// Connections before Auth, from the address or in total.
+    /// Connections before Auth, from the address, from the IPv6 /48 or in total.
     PreAuth,
     /// TLS handshakes in progress from the address, or in total with none to evict.
     Handshakes,
@@ -38,8 +38,8 @@ struct Count {
 struct State {
     /// One entry per IPv4 address or IPv6 /64 holding an open connection.
     per_addr: HashMap<IpAddr, Count>,
-    /// Open connections per IPv6 /48.
-    per_48: HashMap<IpAddr, u64>,
+    /// The same per IPv6 /48, where `handshakes` stays 0.
+    per_48: HashMap<IpAddr, Count>,
     pre_auth: u64,
     /// TLS handshakes in progress by id, so oldest first. At most `handshakes_total`.
     handshakes: BTreeMap<u64, Handshake>,
@@ -98,28 +98,27 @@ impl State {
 
     /// Gives back the pre-Auth slot, the connection slot, or both.
     fn release(&mut self, key: IpAddr, pre_auth: bool, conn: bool) {
-        let Some(count) = self.per_addr.get_mut(&key) else {
-            return;
-        };
+        release_in(&mut self.per_addr, key, pre_auth, conn);
+        if let Some(net) = slash_48(key) {
+            release_in(&mut self.per_48, net, pre_auth, conn);
+        }
         if pre_auth {
-            count.pre_auth = count.pre_auth.saturating_sub(1);
             self.pre_auth = self.pre_auth.saturating_sub(1);
         }
-        if !conn {
-            return;
-        }
+    }
+}
+
+fn release_in(map: &mut HashMap<IpAddr, Count>, key: IpAddr, pre_auth: bool, conn: bool) {
+    let Some(count) = map.get_mut(&key) else {
+        return;
+    };
+    if pre_auth {
+        count.pre_auth = count.pre_auth.saturating_sub(1);
+    }
+    if conn {
         count.conns = count.conns.saturating_sub(1);
         if count.conns == 0 {
-            self.per_addr.remove(&key);
-        }
-        let Some(net) = slash_48(key) else {
-            return;
-        };
-        if let Some(conns) = self.per_48.get_mut(&net) {
-            *conns = conns.saturating_sub(1);
-            if *conns == 0 {
-                self.per_48.remove(&net);
-            }
+            map.remove(&key);
         }
     }
 }
@@ -131,6 +130,7 @@ pub(crate) struct Conns {
     conns_per_addr: u64,
     conns_per_48: u64,
     pre_auth_per_addr: u64,
+    pre_auth_per_48: u64,
     pre_auth_total: u64,
     handshakes_per_addr: u64,
     handshakes_total: u64,
@@ -143,6 +143,7 @@ impl Conns {
             conns_per_addr: limits.conns_per_addr,
             conns_per_48: limits.conns_per_48,
             pre_auth_per_addr: limits.pre_auth_per_addr,
+            pre_auth_per_48: limits.pre_auth_per_48,
             pre_auth_total: limits.pre_auth_total,
             handshakes_per_addr: limits.tls_handshakes_per_addr,
             handshakes_total: limits.tls_handshakes_total,
@@ -166,11 +167,19 @@ impl Conns {
         let net = slash_48(key);
         let mut s = self.lock();
         let have = s.per_addr.get(&key).copied().unwrap_or_default();
-        let in_net = net.and_then(|n| s.per_48.get(&n)).copied().unwrap_or(0);
-        if have.conns >= self.conns_per_addr || (net.is_some() && in_net >= self.conns_per_48) {
+        let in_net = net
+            .and_then(|n| s.per_48.get(&n))
+            .copied()
+            .unwrap_or_default();
+        if have.conns >= self.conns_per_addr || (net.is_some() && in_net.conns >= self.conns_per_48)
+        {
             return Err(Refused::Conns);
         }
-        if have.pre_auth >= self.pre_auth_per_addr || s.pre_auth >= self.pre_auth_total {
+        // Known limit: all sources share the total; raise --pre-auth-total if the metrics show refusals.
+        if have.pre_auth >= self.pre_auth_per_addr
+            || (net.is_some() && in_net.pre_auth >= self.pre_auth_per_48)
+            || s.pre_auth >= self.pre_auth_total
+        {
             return Err(Refused::PreAuth);
         }
         if have.handshakes >= self.handshakes_per_addr
@@ -189,7 +198,9 @@ impl Conns {
         s.handshakes.insert(id, handshake);
         s.pre_auth += 1;
         if let Some(net) = net {
-            *s.per_48.entry(net).or_default() += 1;
+            let count = s.per_48.entry(net).or_default();
+            count.conns += 1;
+            count.pre_auth += 1;
         }
         let count = s.per_addr.entry(key).or_default();
         count.conns += 1;
@@ -500,6 +511,50 @@ mod tests {
         drop(held);
         assert!(authed(&c, ip(64, 0)).is_ok());
         drop(mapped);
+        assert!(c.lock().per_48.is_empty());
+    }
+
+    #[test]
+    fn one_slash_48_gets_64_pre_auth_connections() {
+        let c = conns(Limits::default());
+        let ip = |net: u128, host: u128| {
+            IpAddr::V6(Ipv6Addr::from(
+                0x2001_0db8_0001_u128 << 80 | net << 64 | host,
+            ))
+        };
+        // Past TLS and before Auth, spread over the /64s of one /48.
+        let mut held: Vec<_> = (0..128 * 8)
+            .filter_map(|i| {
+                let mut s = c.accept(ip(i / 8, i % 8)).ok()?;
+                s.end_handshake();
+                Some(s)
+            })
+            .collect();
+        assert_eq!(held.len(), 64);
+        let refused = |host| c.accept(ip(200, host)).err();
+        assert_eq!(refused(0), Some(Refused::PreAuth));
+        assert!(c.accept(v4(0xc633_6407)).is_ok());
+        let other = IpAddr::V6(Ipv6Addr::from(0x2001_0db8_0002_u128 << 80));
+        assert!(c.accept(other).is_ok());
+        // Auth gives a share back, and so does closing.
+        held[0].end_pre_auth();
+        let authed_again = c.accept(ip(200, 1)).unwrap();
+        assert_eq!(refused(2), Some(Refused::PreAuth));
+        drop(held.pop());
+        let closed_again = c.accept(ip(200, 3)).unwrap();
+        assert_eq!(refused(4), Some(Refused::PreAuth));
+        drop((held, authed_again, closed_again));
+        // An evicted connection keeps its share until it is dropped.
+        let mut handshaking: Vec<_> = (0..64)
+            .map(|i| c.accept(ip(i / 4, i % 4)).unwrap())
+            .collect();
+        assert!(c.accept(v4(0xc633_6407)).is_ok());
+        assert_eq!(c.evicted(), 1);
+        assert_eq!(refused(5), Some(Refused::PreAuth));
+        drop(handshaking.remove(0));
+        assert!(c.accept(ip(200, 6)).is_ok());
+        drop(handshaking);
+        assert_eq!(c.in_progress(), (0, 0));
         assert!(c.lock().per_48.is_empty());
     }
 

@@ -625,7 +625,7 @@ rawayan-relay --key <file> --listen <ip:port> [--reflector-ports 3478,3479]
 | Sessions | 20 000 |
 | TCP connections per source IPv4 address or IPv6 /64 | 16 |
 | TCP connections per source IPv6 /48 (IPv4 is not counted) | 1024 |
-| Connections not yet past Auth | 1024 in total, 8 per IPv4 address or IPv6 /64 |
+| Connections not yet past Auth | 1024 in total, 8 per IPv4 address or IPv6 /64, 64 per IPv6 /48 (IPv4 is not counted) |
 | TLS handshakes in progress | 64 in total, 4 per IPv4 address or IPv6 /64. At the total, a new connection ends the oldest handshake of the IPv4 address or IPv6 /48 that holds the most. If that source holds only one and it is under 500 ms old, the new connection is refused |
 | Time from TCP accept to the end of the TLS handshake | 2 s |
 | Time from TCP accept to Auth | 5 s |
@@ -638,6 +638,7 @@ rawayan-relay --key <file> --listen <ip:port> [--reflector-ports 3478,3479]
 | Queued bytes, whole relay | 256 MiB |
 | Read buffer per session | 2 KiB plus rustls' record buffer |
 
+- The limit of 64 connections before Auth slows a large site that reconnects at once, because its nodes take turns through the 64 slots. A relay that serves more than about 128 nodes in one /48 should raise `--pre-auth-per-48`.
 - Limiter tables: every limiter keyed by an address prefix or a NodeId is a fixed table of 4096 token buckets, indexed by SipHash-1-3 of the key under a random key drawn at start. Keys that collide share a bucket, which can only make the limit stricter for them. The table never grows, whatever a peer sends or spoofs. Two limits are kept exactly instead: the publish rate of §12.8, and the send rate, a bucket in each session, which is per NodeId because a NodeId has one session. The per-address and per-/48 connection counts are kept in maps with one entry per address or /48 that holds an open connection, so open connections bound them.
 - At each epoch change the relay sends KeyUpdate (§12.4) to every authenticated session.
 - `--domain` is refused above 150 bytes (§12.8).
@@ -713,7 +714,7 @@ Each row is a requirement on the implementation: the risk, and the bound or chec
 | Signature reused across protocols | Distinct `\0`-terminated context per use; `verify_strict`; signed bytes are the received bytes |
 | Unlisted peer reaches a handler | Allowlist checked in the TLS client verifier; no allowlist means no accept; `Allow::Any` is explicit |
 | Relay Auth replayed or forwarded | Signature covers the pinned `relay_id` and a fresh 32-byte nonce |
-| Relay connection flood | Per IPv4 address or IPv6 /64: 16 TCP connections, 8 before Auth, 4 TLS handshakes in progress. Per IPv6 /48: 1024 TCP connections. In total: 1024 before Auth, 64 TLS handshakes; at that total a new connection ends the oldest handshake of the source that holds the most (§12.11). The limits bound memory and keep one source from holding every slot against a newcomer; they do not promise a slot to every newcomer while many sources connect at once. 2 s to finish TLS, 5 s to Auth, 200 signature checks per second per /24 or /48 |
+| Relay connection flood | Per IPv4 address or IPv6 /64: 16 TCP connections, 8 before Auth, 4 TLS handshakes in progress. Per IPv6 /48: 1024 TCP connections, 64 before Auth. In total: 1024 before Auth, 64 TLS handshakes; at that total a new connection ends the oldest handshake of the source that holds the most (§12.11). The limits bound memory and keep one source from holding every slot against a newcomer; they do not promise a slot to every newcomer while many sources connect at once. 2 s to finish TLS, 5 s to Auth, 200 signature checks per second per /24 or /48 |
 | Limiter state grown by spoofed sources | Every prefix or NodeId limiter is a fixed table of 4096 keyed-hash token buckets; colliding keys share a bucket (§12.11) |
 | Oversized or malformed relay input | Upgrade request ≤ 4 KiB and 32 headers; WebSocket payload ≤ 1536, control ≤ 125, no 64-bit length, no fragments; wrong frame closes the session |
 | Relay forwarding flood or slow receiver | 1 MiB/s per NodeId, each Send charged its length plus 64 bytes; 32 queued frames per destination; 256 MiB queued in total; drop, never block the reader |
