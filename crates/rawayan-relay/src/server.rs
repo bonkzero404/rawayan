@@ -497,7 +497,7 @@ async fn connection(relay: Arc<Relay>, tcp: TcpStream, ip: IpAddr, mut slots: Sl
         queue,
         Arc::clone(&handle.stop),
     ));
-    read_session(&relay, &node_id, ip, &mut reader, &handle).await;
+    read_session(&relay, &node, ip, &mut reader, &handle).await;
     relay.unregister(&node_id, id);
     drop_if_running(&handle.stop);
     let _ = task.await;
@@ -624,7 +624,7 @@ async fn read_upgrade(tls: &mut TlsStream<TcpStream>) -> Option<[u8; 28]> {
 /// The reader task of an authenticated session. It never waits on a queue.
 async fn read_session(
     relay: &Relay,
-    node_id: &[u8; 32],
+    node: &NodeId,
     ip: IpAddr,
     reader: &mut WsReader<Rd>,
     own: &Handle,
@@ -669,7 +669,7 @@ async fn read_session(
         let now = Instant::now();
         match Frame::decode(reader.payload(range)) {
             Ok(Frame::Send { dst, datagram }) => {
-                let sent = relay.forward(node_id, &dst, datagram, &mut bucket, now);
+                let sent = relay.forward(node.as_bytes(), &dst, datagram, &mut bucket, now);
                 let quiet = last_gone
                     .is_none_or(|t| now.saturating_duration_since(t) >= PEER_GONE_INTERVAL);
                 if sent == Forwarded::NoSession && quiet {
@@ -684,7 +684,7 @@ async fn read_session(
                     .shared
                     .records
                     .as_ref()
-                    .is_some_and(|store| store.publish(record, node_id, ip));
+                    .is_some_and(|store| store.publish(record, node, ip));
                 if stored {
                     relay.shared.metrics.records_published.fetch_add(1, Relaxed);
                 }
@@ -1139,6 +1139,49 @@ mod tests {
         let store = relay.shared.records.as_ref().unwrap();
         assert_eq!(store.stored(), 1);
         assert_eq!(relay.shared.metrics.records_published.load(Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_spent_send_bucket_does_not_stop_a_publish() {
+        let unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let own = Record {
+            seq: 1,
+            expires: u32::try_from(unix + 3600).unwrap(),
+            relay_id: *relay_key().node_id().as_bytes(),
+            relay_host: "relay.example.org".into(),
+            relay_port: 443,
+            direct: vec![],
+        }
+        .sign(&key(1), "example.org")
+        .unwrap();
+        // No refill, and room for one 1-byte Send.
+        let limits = Limits {
+            send_rate: 0,
+            send_burst: 65,
+            ..Limits::default()
+        };
+        let relay = relay_state("--dns 127.0.0.1:0 --domain example.org", limits);
+        let (relay, addr) = start(relay).await;
+        let mut a = connect(addr, 1).await;
+        let _b = connect(addr, 2).await;
+        for _ in 0..2 {
+            a.send(&Frame::Send {
+                dst: id(2),
+                datagram: b"x",
+            })
+            .await
+            .unwrap();
+        }
+        a.send(&Frame::Publish { record: &own }).await.unwrap();
+        // The pong comes back once the frames before the ping were handled.
+        a.send_ws(ws::Opcode::Ping, b"end").await.unwrap();
+        let (opcode, _) = timeout(LIMIT, a.frame()).await.unwrap().unwrap();
+        assert_eq!(opcode, ws::Opcode::Pong);
+        assert_eq!(relay.shared.metrics.dropped_rate.load(Relaxed), 1);
+        assert_eq!(relay.shared.records.as_ref().unwrap().stored(), 1);
     }
 
     #[tokio::test]

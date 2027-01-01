@@ -152,23 +152,21 @@ impl DnsStore {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Stores `record` published by the session authenticated as `node_id`
+    /// Stores `record` published by the session authenticated as `node`
     /// from TCP source `source`, and returns whether it was stored.
-    pub(crate) fn publish(&self, record: &[u8], node_id: &[u8; 32], source: IpAddr) -> bool {
-        self.publish_at(record, node_id, source, Instant::now(), unix_now())
+    pub(crate) fn publish(&self, record: &[u8], node: &NodeId, source: IpAddr) -> bool {
+        self.publish_at(record, node, source, Instant::now(), unix_now())
     }
 
     fn publish_at(
         &self,
         record: &[u8],
-        node_id: &[u8; 32],
+        node: &NodeId,
         source: IpAddr,
         now: Instant,
         unix: u64,
     ) -> bool {
-        let Ok(node) = NodeId::from_bytes(node_id) else {
-            return false;
-        };
+        let node_id = node.as_bytes();
         let mut s = self.lock();
         // The rate check comes before the signature, so a flood costs no Ed25519 work.
         if !s.allow_publish(node_id, now, self.publishers) {
@@ -184,7 +182,7 @@ impl DnsStore {
         };
         // Verifying against the session's NodeId refuses a record for any other node.
         // Known limit: the Ed25519 check runs under the store lock, at most one per NodeId per 10 s, so DNS lookups wait behind it; verify outside the lock if profiles show the contention.
-        let Ok(verified) = Record::verify(record, &self.domain, &node, unix, min_seq) else {
+        let Ok(verified) = Record::verify(record, &self.domain, node, unix, min_seq) else {
             return false;
         };
         s.remove(node_id);
@@ -361,8 +359,7 @@ mod tests {
     /// Publishes key `i`'s record from `source`, 10 s after the last call.
     fn publish(s: &DnsStore, i: u32, ttl: u64, source: IpAddr, clock: &mut Instant) -> bool {
         *clock += PUBLISH_INTERVAL;
-        let id = *key(i).node_id().as_bytes();
-        s.publish_at(&record(i, 1, ttl), &id, source, *clock, UNIX)
+        s.publish_at(&record(i, 1, ttl), &key(i).node_id(), source, *clock, UNIX)
     }
 
     fn has(s: &DnsStore, i: u32) -> bool {
@@ -377,7 +374,7 @@ mod tests {
     fn publish_rules() {
         let s = store(100_000);
         let t0 = Instant::now();
-        let id = *key(1).node_id().as_bytes();
+        let id = key(1).node_id();
         let src = v4(0xc000_0201);
         assert!(s.publish_at(&record(1, 5, 3600), &id, src, t0, UNIX));
         assert_eq!(s.lookup(&key(1).node_id(), UNIX), Some(record(1, 5, 3600)));
@@ -403,7 +400,7 @@ mod tests {
         // 300 NodeIds at one instant would share some of the 4096 buckets of a
         // limiter table; each is limited on its own, so all are stored.
         for i in 0..300 {
-            let id = *key(i).node_id().as_bytes();
+            let id = key(i).node_id();
             assert!(
                 s.publish_at(&record(i, 1, 3600), &id, v4(i << 8), t0, UNIX),
                 "{i}"
@@ -421,7 +418,7 @@ mod tests {
         let s = DnsStore::new(DOMAIN, &limits);
         let t0 = Instant::now();
         let try_at = |i: u32, now| {
-            let id = *key(i).node_id().as_bytes();
+            let id = key(i).node_id();
             s.publish_at(&record(i, 1, 3600), &id, v4(1), now, UNIX)
         };
         assert!(try_at(1, t0) && try_at(2, t0));
@@ -437,13 +434,13 @@ mod tests {
     fn publish_for_another_node_refused() {
         let s = store(100_000);
         let mut clock = Instant::now();
-        let session = *key(1).node_id().as_bytes();
+        let session = key(1).node_id();
         // Key 2's record, valid for key 2, sent on key 1's session.
         assert!(!s.publish_at(&record(2, 1, 3600), &session, v4(1), clock, UNIX));
         assert!(!has(&s, 1) && !has(&s, 2));
         // And key 2 cannot overwrite key 1 either.
         assert!(publish(&s, 1, 3600, v4(1), &mut clock));
-        let other = *key(2).node_id().as_bytes();
+        let other = key(2).node_id();
         assert!(!s.publish_at(
             &record(1, 9, 3600),
             &other,
@@ -452,6 +449,30 @@ mod tests {
             UNIX
         ));
         assert_eq!(s.lookup(&key(1).node_id(), UNIX), Some(record(1, 1, 3600)));
+    }
+
+    #[test]
+    fn a_refused_publish_does_no_curve_arithmetic() {
+        use std::hint::black_box;
+        let s = store(100_000);
+        let node = key(1).node_id();
+        assert!(!s.publish(b"", &node, v4(1)), "spends the 10 s");
+        // Best of 5, so a preempted round does not fail it.
+        let best = |f: &dyn Fn()| {
+            let round = |_| {
+                let t = Instant::now();
+                (0..10).for_each(|_| f());
+                t.elapsed()
+            };
+            (0..5).map(round).min().unwrap()
+        };
+        let refused = best(&|| {
+            black_box(s.publish(black_box(b""), &node, v4(1)));
+        });
+        let decode = best(&|| {
+            black_box(NodeId::from_bytes(black_box(node.as_bytes())).ok());
+        });
+        assert!(refused * 10 < decode, "{refused:?} against {decode:?}");
     }
 
     #[test]
@@ -468,7 +489,7 @@ mod tests {
         }
         .sign(&k, "example.com")
         .unwrap();
-        let id = *k.node_id().as_bytes();
+        let id = k.node_id();
         assert!(!s.publish_at(&other, &id, v4(1), Instant::now(), UNIX));
     }
 
@@ -534,7 +555,7 @@ mod tests {
         let s = store(100_000);
         let mut clock = Instant::now();
         assert!(publish(&s, 1, 60, v4(1), &mut clock));
-        let id = *key(2).node_id().as_bytes();
+        let id = key(2).node_id();
         let later = record(2, 1, 3600);
         assert!(s.publish_at(&later, &id, v4(1), clock + PUBLISH_INTERVAL, UNIX + 60));
         assert_eq!(s.stored(), 1);
@@ -664,7 +685,7 @@ mod tests {
         .sign(&k, DOMAIN)
         .unwrap();
         let store = shared.records.as_ref().unwrap();
-        assert!(store.publish(&bytes, k.node_id().as_bytes(), v4(0x7f00_0001)));
+        assert!(store.publish(&bytes, &k.node_id(), v4(0x7f00_0001)));
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         let server = Arc::clone(&shared);
