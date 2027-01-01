@@ -36,3 +36,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - The `graviola` feature, on by default: X25519, P-256 key agreement and P-256 ECDSA through graviola on x86_64 and aarch64 CPUs that support it, with RustCrypto as the fallback. `default-features = false` gives a RustCrypto-only build.
 - The `graviola-aead` feature, opt-in: packet protection through graviola as well.
 - Minimum supported Rust version: 1.89.
+
+### Changed
+
+- A connection closes with `PROTOCOL_VIOLATION` when a packet number decodes above 2^62-1 (RFC 9000 §12.3).
+- `rawayan-relay` counts each Send as its length plus 64 bytes of `--send-rate`, so a node sending 1200-byte datagrams at the default limit gets about 5% less goodput.
+- `rawayan-relay` limits one IPv6 /48 to 1024 TCP connections (`--conns-per-48`) and 64 connections before Auth (`--pre-auth-per-48`), and discovery records count per /48 instead of per /64. A relay that serves many nodes in one /48 may need to raise these and `--records-per-prefix`.
+- When `--tls-handshakes-total` is reached, `rawayan-relay` can end the oldest handshake of the source that holds the most to admit a new connection. The metric `rawayan_relay_handshakes_evicted` counts them.
