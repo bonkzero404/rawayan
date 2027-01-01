@@ -6,6 +6,8 @@
 //! code, so `rawayan-relay` and the fuzz targets share them.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+// Rust 1.101 reports the crate:: link targets in module docs as redundant, and 1.99 cannot resolve the links without them.
+#![allow(rustdoc::redundant_explicit_links)]
 
 mod discovery;
 mod endpoint;
