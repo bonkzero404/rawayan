@@ -593,6 +593,8 @@ pub struct Streams {
     /// Streams with STOP_SENDING, RESET_STREAM or STREAM_DATA_BLOCKED to send.
     control: BTreeSet<StreamId>,
     events: VecDeque<StreamEvent>,
+    /// An `Available` event is queued; at most one per direction.
+    available_event: PerDir<bool>,
 }
 
 type SendKey = (Reverse<i32>, StreamId);
@@ -653,6 +655,7 @@ impl Streams {
             held: None,
             control: BTreeSet::new(),
             events: VecDeque::new(),
+            available_event: PerDir::default(),
         }
     }
 
@@ -665,6 +668,12 @@ impl Streams {
             bidi: p.initial_max_streams_bidi,
             uni: p.initial_max_streams_uni,
         };
+        for dir in DIRS {
+            // The real 0-RTT parameters can allow an `open` the remembered ones refused.
+            if self.streams_blocked_sent[dir].is_some_and(|refused| self.max_local[dir] > refused) {
+                self.report_available(dir);
+            }
+        }
         self.peer_bidi_local = p.initial_max_stream_data_bidi_local;
         self.peer_bidi_remote = p.initial_max_stream_data_bidi_remote;
         self.peer_uni = p.initial_max_stream_data_uni;
@@ -693,7 +702,11 @@ impl Streams {
     }
 
     pub(crate) fn poll_event(&mut self) -> Option<StreamEvent> {
-        self.events.pop_front()
+        let e = self.events.pop_front();
+        if let Some(StreamEvent::Available(dir)) = e {
+            self.available_event[dir] = false;
+        }
+        e
     }
 
     // ---- application API ----
@@ -1220,6 +1233,13 @@ impl Streams {
     pub(crate) fn on_max_streams(&mut self, dir: Dir, max: u64) {
         if max > self.max_local[dir] {
             self.max_local[dir] = max;
+            self.report_available(dir);
+        }
+    }
+
+    fn report_available(&mut self, dir: Dir) {
+        if !self.available_event[dir] {
+            self.available_event[dir] = true;
             self.events.push_back(StreamEvent::Available(dir));
         }
     }
@@ -3241,6 +3261,42 @@ mod tests {
         }
         assert!(c.map.is_empty() && s.map.is_empty());
         assert!(c.events.contains(&StreamEvent::Available(Dir::Uni)));
+    }
+
+    #[test]
+    fn higher_zero_rtt_stream_limits_are_reported_after_a_refused_open() {
+        let limit = |n| TransportConfig {
+            max_streams_bidi: n,
+            max_streams_uni: n,
+            ..config()
+        };
+        let mut c = Streams::new(Side::Client, &limit(1));
+        c.set_peer_params(&limit(1).params());
+        assert!(c.open(Dir::Bidi).is_some());
+        assert_eq!(c.open(Dir::Bidi), None);
+        // The same limit again changes nothing, and no `open` was refused for Uni.
+        c.set_peer_params(&limit(1).params());
+        assert_eq!(c.poll_event(), None);
+        c.set_peer_params(&limit(2).params());
+        assert_eq!(c.poll_event(), Some(StreamEvent::Available(Dir::Bidi)));
+        assert_eq!(c.poll_event(), None);
+        assert!(c.open(Dir::Bidi).is_some());
+    }
+
+    #[test]
+    fn rising_stream_limits_queue_one_event_per_direction() {
+        let (mut c, _) = pair();
+        while c.poll_event().is_some() {}
+        for max in 1000..2000 {
+            c.on_max_streams(Dir::Uni, max);
+            c.on_max_streams(Dir::Bidi, max);
+        }
+        assert_eq!(c.poll_event(), Some(StreamEvent::Available(Dir::Uni)));
+        // Taken, so the next raise is reported again.
+        c.on_max_streams(Dir::Uni, 2000);
+        assert_eq!(c.poll_event(), Some(StreamEvent::Available(Dir::Bidi)));
+        assert_eq!(c.poll_event(), Some(StreamEvent::Available(Dir::Uni)));
+        assert_eq!(c.poll_event(), None);
     }
 
     #[test]
