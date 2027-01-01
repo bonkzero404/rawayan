@@ -21,7 +21,7 @@ use rawayan_p2p::wire::domain;
 const USAGE: &str = "usage: rawayan-relay --key <file> --listen <ip:port> [--reflector-ports 3478,3479]
                      [--dns <ip:port> --domain <domain>] [--metrics 127.0.0.1:<port> [--metrics-public]]
                      [--<limit> <n>]...
-limits: --max-sessions --conns-per-addr --pre-auth-total --pre-auth-per-addr
+limits: --max-sessions --conns-per-addr --conns-per-48 --pre-auth-total --pre-auth-per-addr
         --tls-handshakes-total --tls-handshakes-per-addr --tls-timeout-ms --auth-timeout-ms
         --sig-checks-per-prefix --reflector-per-node --reflector-per-prefix --reflector-total
         --dns-per-prefix --dns-total --max-records --records-per-prefix
@@ -74,6 +74,8 @@ impl Shared {
 pub(crate) struct Limits {
     pub(crate) sessions: u64,
     pub(crate) conns_per_addr: u64,
+    /// Per IPv6 /48; IPv4 is not counted.
+    pub(crate) conns_per_48: u64,
     pub(crate) pre_auth_total: u64,
     pub(crate) pre_auth_per_addr: u64,
     pub(crate) tls_handshakes_total: u64,
@@ -101,6 +103,7 @@ impl Default for Limits {
         Self {
             sessions: 20_000,
             conns_per_addr: 16,
+            conns_per_48: 1024,
             pre_auth_total: 1024,
             pre_auth_per_addr: 8,
             tls_handshakes_total: 64,
@@ -129,6 +132,7 @@ impl Limits {
         Some(match flag {
             "--max-sessions" => &mut self.sessions,
             "--conns-per-addr" => &mut self.conns_per_addr,
+            "--conns-per-48" => &mut self.conns_per_48,
             "--pre-auth-total" => &mut self.pre_auth_total,
             "--pre-auth-per-addr" => &mut self.pre_auth_per_addr,
             "--tls-handshakes-total" => &mut self.tls_handshakes_total,
@@ -297,9 +301,10 @@ mod tests {
         assert!(Shared::new(c).records.is_none());
         let c = parse(
             "--key k --listen [::]:443 --conns-per-addr 20000 --reflector-ports 5000,5001 \
-             --read-buffer 4096 --dns 0.0.0.0:53 --domain example.org",
+             --read-buffer 4096 --conns-per-48 5 --dns 0.0.0.0:53 --domain example.org",
         )?;
         assert_eq!(c.limits.conns_per_addr, 20000);
+        assert_eq!(c.limits.conns_per_48, 5);
         assert_eq!(c.limits.read_buffer, 4096);
         assert_eq!(c.reflector_ports, [5000, 5001]);
         assert!(Shared::new(c).records.is_some());

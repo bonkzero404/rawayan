@@ -15,7 +15,7 @@ pub(crate) const FRAME_COST: u64 = 64;
 /// Which cap refused a new connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refused {
-    /// TCP connections from the address or /64.
+    /// TCP connections from the address or /64, or from the IPv6 /48.
     Conns,
     /// Connections before Auth, from the address or in total.
     PreAuth,
@@ -34,8 +34,14 @@ struct Count {
 struct State {
     /// One entry per IPv4 address or IPv6 /64 holding an open connection.
     per_addr: HashMap<IpAddr, Count>,
+    /// Open connections per IPv6 /48.
+    per_48: HashMap<IpAddr, u64>,
     pre_auth: u64,
     handshakes: u64,
+}
+
+fn slash_48(key: IpAddr) -> Option<IpAddr> {
+    key.is_ipv6().then(|| limit::key_24_48(key))
 }
 
 /// The connection counts of SPEC §12.11. Every slot is released by dropping
@@ -43,6 +49,7 @@ struct State {
 #[derive(Debug)]
 pub(crate) struct Conns {
     conns_per_addr: u64,
+    conns_per_48: u64,
     pre_auth_per_addr: u64,
     pre_auth_total: u64,
     handshakes_per_addr: u64,
@@ -54,6 +61,7 @@ impl Conns {
     pub(crate) fn new(limits: &Limits) -> Self {
         Self {
             conns_per_addr: limits.conns_per_addr,
+            conns_per_48: limits.conns_per_48,
             pre_auth_per_addr: limits.pre_auth_per_addr,
             pre_auth_total: limits.pre_auth_total,
             handshakes_per_addr: limits.tls_handshakes_per_addr,
@@ -70,9 +78,11 @@ impl Conns {
     /// connection from `ip`, all three or none.
     pub(crate) fn accept(self: &Arc<Self>, ip: IpAddr) -> Result<Slots, Refused> {
         let key = limit::key_32_64(ip);
+        let net = slash_48(key);
         let mut s = self.lock();
         let have = s.per_addr.get(&key).copied().unwrap_or_default();
-        if have.conns >= self.conns_per_addr {
+        let in_net = net.and_then(|n| s.per_48.get(&n)).copied().unwrap_or(0);
+        if have.conns >= self.conns_per_addr || (net.is_some() && in_net >= self.conns_per_48) {
             return Err(Refused::Conns);
         }
         if have.pre_auth >= self.pre_auth_per_addr || s.pre_auth >= self.pre_auth_total {
@@ -83,6 +93,9 @@ impl Conns {
         }
         s.pre_auth += 1;
         s.handshakes += 1;
+        if let Some(net) = net {
+            *s.per_48.entry(net).or_default() += 1;
+        }
         let count = s.per_addr.entry(key).or_default();
         count.conns += 1;
         count.pre_auth += 1;
@@ -120,6 +133,17 @@ impl Conns {
         }
         if count.conns == 0 {
             s.per_addr.remove(&key);
+        }
+        if !conn {
+            return;
+        }
+        if let Some(net) = slash_48(key) {
+            if let Some(conns) = s.per_48.get_mut(&net) {
+                *conns = conns.saturating_sub(1);
+                if *conns == 0 {
+                    s.per_48.remove(&net);
+                }
+            }
         }
     }
 }
@@ -280,6 +304,36 @@ mod tests {
         // Every slot came back and the map holds nothing.
         assert_eq!(c.in_progress(), (0, 0));
         assert!(c.lock().per_addr.is_empty());
+    }
+
+    #[test]
+    fn one_slash_48_gets_1024_connections() {
+        let c = conns(Limits::default());
+        let ip = |net: u128, host: u128| {
+            IpAddr::V6(Ipv6Addr::from(
+                0x2001_0db8_0001_u128 << 80 | net << 64 | host,
+            ))
+        };
+        // 65 /64s of one /48, 16 connections each.
+        let held: Vec<_> = (0..65 * 16)
+            .map(|i| authed(&c, ip(i / 16, i % 16)))
+            .collect();
+        assert_eq!(held.iter().filter(|r| r.is_ok()).count(), 1024);
+        assert_eq!(
+            authed(&c, ip(64, 0)).err(),
+            Some(Refused::Conns),
+            "a fresh /64 of a full /48"
+        );
+        assert!(authed(&c, IpAddr::V6(Ipv6Addr::from(0x2001_0db8_0002_u128 << 80))).is_ok());
+        // IPv4 has no such cap, also when a dual-stack socket maps it into one /48.
+        let mapped: Vec<_> = (0..65 * 16)
+            .map(|i| authed(&c, IpAddr::V6(Ipv4Addr::from(i << 8).to_ipv6_mapped())))
+            .collect();
+        assert!(mapped.iter().all(Result::is_ok));
+        drop(held);
+        assert!(authed(&c, ip(64, 0)).is_ok());
+        drop(mapped);
+        assert!(c.lock().per_48.is_empty());
     }
 
     #[test]

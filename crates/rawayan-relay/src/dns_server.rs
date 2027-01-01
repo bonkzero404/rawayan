@@ -34,7 +34,7 @@ struct Entry {
     bytes: Vec<u8>,
     seq: u64,
     expires: u32,
-    /// The publishing session's /24 or /64.
+    /// The publishing session's /24 or /48.
     prefix: IpAddr,
 }
 
@@ -186,7 +186,7 @@ impl DnsStore {
             return false;
         };
         s.remove(node_id);
-        let prefix = limit::key_24_64(source);
+        let prefix = limit::key_24_48(source);
         if s.prefix_len(&prefix) >= self.per_prefix {
             s.evict_soonest(&prefix);
         } else if s.records.len() >= self.max {
@@ -517,12 +517,12 @@ mod tests {
         // The 257th replaced its own prefix's soonest-expiring record.
         assert!(!has(&s, 0) && has(&s, 1) && has(&s, 256));
         assert_eq!(s.stored(), 266);
-        // A /64 counts as one IPv6 prefix.
+        // A /48 counts as one IPv6 prefix.
         let v6 = |i: u32| IpAddr::V6((0x2001_0db8_0000_0001_u128 << 64 | u128::from(i)).into());
         for i in 0..300 {
             assert!(publish(&s, 20_000 + i, 3600, v6(i), &mut clock));
         }
-        assert_eq!(prefix_count(&s, v6(0)), 256);
+        assert_eq!(prefix_count(&s, limit::key_24_48(v6(0))), 256);
     }
 
     #[test]
@@ -548,6 +548,24 @@ mod tests {
         assert_eq!(s.stored(), 10);
         assert!(has(&s, 100) && has(&s, 101) && has(&s, 200));
         assert!(!has(&s, 0) && has(&s, 1));
+    }
+
+    #[test]
+    fn one_slash_48_is_one_publisher_prefix() {
+        let s = store(10);
+        let mut clock = Instant::now();
+        // Three nodes behind one IPv4 /24.
+        for i in 0..3 {
+            assert!(publish(&s, 100 + i, 3600, v4(0xc633_6400 + i), &mut clock));
+        }
+        // One record from each of nine /64s of one /48, with room left for seven.
+        let v6 =
+            |net: u32| IpAddr::V6(((0x2001_0db8_0001_u128 << 16 | u128::from(net)) << 64).into());
+        for n in 0..9 {
+            assert!(publish(&s, 1000 + n, 3600, v6(n), &mut clock));
+        }
+        assert_eq!(s.stored(), 10);
+        assert!((0..3).all(|i| has(&s, 100 + i)));
     }
 
     #[test]

@@ -92,13 +92,12 @@ impl PrefixLimiter {
 const _: () = assert!(PrefixLimiter::BUCKETS.is_power_of_two());
 
 /// The key for limits per /24 (IPv4) or /48 (IPv6): signature checks,
-/// reflector and DNS replies.
+/// reflector and DNS replies, and the discovery store.
 pub fn key_24_48(ip: IpAddr) -> IpAddr {
     prefix(ip, 24, 48)
 }
 
-/// The key for limits per /24 (IPv4) or /64 (IPv6): the probe budget and the
-/// discovery store.
+/// The key for limits per /24 (IPv4) or /64 (IPv6): the probe budget.
 pub fn key_24_64(ip: IpAddr) -> IpAddr {
     prefix(ip, 24, 64)
 }
