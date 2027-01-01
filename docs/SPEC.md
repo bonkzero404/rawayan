@@ -626,7 +626,7 @@ rawayan-relay --key <file> --listen <ip:port> [--reflector-ports 3478,3479]
 | TCP connections per source IPv4 address or IPv6 /64 | 16 |
 | TCP connections per source IPv6 /48 (IPv4 is not counted) | 1024 |
 | Connections not yet past Auth | 1024 in total, 8 per IPv4 address or IPv6 /64 |
-| TLS handshakes in progress | 64 in total, 4 per IPv4 address or IPv6 /64 |
+| TLS handshakes in progress | 64 in total, 4 per IPv4 address or IPv6 /64. At the total, a new connection ends the oldest handshake of the IPv4 address or IPv6 /48 that holds the most. If that source holds only one and it is under 500 ms old, the new connection is refused |
 | Time from TCP accept to the end of the TLS handshake | 2 s |
 | Time from TCP accept to Auth | 5 s |
 | Signature checks per /24 (IPv4) or /48 (IPv6) | 200 per second |
@@ -643,7 +643,7 @@ rawayan-relay --key <file> --listen <ip:port> [--reflector-ports 3478,3479]
 - `--domain` is refused above 150 bytes (§12.8).
 - The reflector and DNS server reply from the address their socket is bound to. With an unspecified `--listen` or `--dns` IP, the kernel picks a reply's source by route lookup, and on a host with more than one address that can differ from the address the request went to. Clients check the source (§12.5, §12.8) and drop such replies, so a relay with more than one address must give a specific one. The relay prints a warning at start for an unspecified IP.
 
-- Metrics: with `--metrics`, plain-text Prometheus format at `GET /metrics` on that address, written by hand: sessions, sessions before Auth, TLS handshakes, Auth failures by reason, frames and bytes forwarded, frames dropped by reason (rate, queue, no session), queued bytes, reflector replies and drops, DNS answers and drops, records stored. It refuses a non-loopback address unless `--metrics-public` is given. Without `--metrics` the relay prints the same counters as one log line every 60 s.
+- Metrics: with `--metrics`, plain-text Prometheus format at `GET /metrics` on that address, written by hand: sessions, sessions before Auth, TLS handshakes, connections refused by reason, handshakes evicted, Auth failures by reason, frames and bytes forwarded, frames dropped by reason (rate, queue, no session), queued bytes, reflector replies and drops, DNS answers and drops, records stored. It refuses a non-loopback address unless `--metrics-public` is given. Without `--metrics` the relay prints the same counters as one log line every 60 s.
 
 ## 13. Errors and observability
 
@@ -713,7 +713,7 @@ Each row is a requirement on the implementation: the risk, and the bound or chec
 | Signature reused across protocols | Distinct `\0`-terminated context per use; `verify_strict`; signed bytes are the received bytes |
 | Unlisted peer reaches a handler | Allowlist checked in the TLS client verifier; no allowlist means no accept; `Allow::Any` is explicit |
 | Relay Auth replayed or forwarded | Signature covers the pinned `relay_id` and a fresh 32-byte nonce |
-| Relay connection flood | Per IPv4 address or IPv6 /64: 16 TCP connections, 8 before Auth, 4 TLS handshakes in progress. Per IPv6 /48: 1024 TCP connections. In total: 1024 before Auth, 64 TLS handshakes. 2 s to finish TLS, 5 s to Auth, 200 signature checks per second per /24 or /48 |
+| Relay connection flood | Per IPv4 address or IPv6 /64: 16 TCP connections, 8 before Auth, 4 TLS handshakes in progress. Per IPv6 /48: 1024 TCP connections. In total: 1024 before Auth, 64 TLS handshakes; at that total a new connection ends the oldest handshake of the source that holds the most (§12.11). The limits bound memory and keep one source from holding every slot against a newcomer; they do not promise a slot to every newcomer while many sources connect at once. 2 s to finish TLS, 5 s to Auth, 200 signature checks per second per /24 or /48 |
 | Limiter state grown by spoofed sources | Every prefix or NodeId limiter is a fixed table of 4096 keyed-hash token buckets; colliding keys share a bucket (§12.11) |
 | Oversized or malformed relay input | Upgrade request ≤ 4 KiB and 32 headers; WebSocket payload ≤ 1536, control ≤ 125, no 64-bit length, no fragments; wrong frame closes the session |
 | Relay forwarding flood or slow receiver | 1 MiB/s per NodeId, each Send charged its length plus 64 bytes; 32 queued frames per destination; 256 MiB queued in total; drop, never block the reader |

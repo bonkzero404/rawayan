@@ -467,11 +467,18 @@ async fn connection(relay: Arc<Relay>, tcp: TcpStream, ip: IpAddr, mut slots: Sl
     let m = &relay.shared.metrics;
     let _ = tcp.set_nodelay(true);
     let tls_timeout = Duration::from_millis(limits.tls_timeout_ms);
-    let Ok(Ok(tls)) = tokio::time::timeout(tls_timeout, relay.acceptor.accept(tcp)).await else {
+    let tls = tokio::select! {
+        tls = tokio::time::timeout(tls_timeout, relay.acceptor.accept(tcp)) => tls,
+        () = slots.evicted() => return,
+    };
+    let Ok(Ok(tls)) = tls else {
         m.tls_failed.fetch_add(1, Relaxed);
         return;
     };
-    slots.end_handshake();
+    // An eviction that raced the end of the handshake still wins.
+    if !slots.end_handshake() {
+        return;
+    }
     let deadline = start + Duration::from_millis(limits.auth_timeout_ms);
     let (node, mut reader, mut writer) =
         match tokio::time::timeout_at(deadline, pre_auth(&relay, tls, ip)).await {
@@ -999,8 +1006,9 @@ mod tests {
         }
         assert_eq!(relay.shared.metrics.refused_handshakes.load(Relaxed), 1);
 
-        // The total of 64 holds across addresses; one address stands in here.
+        // The total of 64 holds across addresses, so a 65th takes the oldest slot; one address stands in here.
         let limits = Limits {
+            tls_timeout_ms: 600_000,
             tls_handshakes_per_addr: 1000,
             pre_auth_per_addr: 1000,
             conns_per_addr: 1000,
@@ -1012,9 +1020,10 @@ mod tests {
             open.push(TcpStream::connect(addr).await.unwrap());
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let mut extra = TcpStream::connect(addr).await.unwrap();
-        assert!(closed_within(&mut extra, LIMIT).await);
-        assert_eq!(relay.shared.conns.in_progress(), (64, 64));
+        let _extra = TcpStream::connect(addr).await.unwrap();
+        assert!(closed_within(&mut open[0], LIMIT).await);
+        assert_eq!(relay.shared.conns.evicted(), 1);
+        eventually(|| relay.shared.conns.in_progress() == (64, 64)).await;
     }
 
     #[tokio::test]
@@ -1182,6 +1191,30 @@ mod tests {
         assert_eq!(opcode, ws::Opcode::Pong);
         assert_eq!(relay.shared.metrics.dropped_rate.load(Relaxed), 1);
         assert_eq!(relay.shared.records.as_ref().unwrap().stored(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_full_handshake_total_evicts_the_oldest_one() {
+        let limits = Limits {
+            tls_handshakes_total: 2,
+            // Only an eviction closes a silent connection within this test.
+            tls_timeout_ms: 600_000,
+            ..Limits::default()
+        };
+        let (relay, addr) = started(limits).await;
+        let mut first = TcpStream::connect(addr).await.unwrap();
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        eventually(|| relay.shared.conns.in_progress().1 == 2).await;
+        let _c = connect(addr, 1).await;
+        assert!(closed_within(&mut first, LIMIT).await);
+        assert!(!closed_within(&mut second, Duration::from_millis(100)).await);
+        eventually(|| relay.shared.conns.in_progress() == (1, 1)).await;
+        let text = crate::metrics::prometheus(&relay.shared);
+        assert!(
+            text.contains("rawayan_relay_handshakes_evicted 1\n"),
+            "{text}"
+        );
+        assert!(text.contains("rawayan_relay_tls_failed 0\n"), "{text}");
     }
 
     #[tokio::test]

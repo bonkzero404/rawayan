@@ -70,6 +70,7 @@ fn samples(shared: &Shared) -> Vec<(&'static str, &'static str, u64)> {
             "reason=\"handshakes\"",
             load(&m.refused_handshakes),
         ),
+        ("handshakes_evicted", "", shared.conns.evicted()),
         ("tls_failed", "", load(&m.tls_failed)),
         (
             "auth_failed",

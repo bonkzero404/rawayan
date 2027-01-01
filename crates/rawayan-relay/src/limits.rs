@@ -1,16 +1,20 @@
 //! Connection slots per source address and the per-session send bucket (SPEC §12.11).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rawayan_p2p::limit::{self, Rate};
+use tokio::sync::oneshot;
 
 use crate::Limits;
 
 /// Send rate tokens each Send costs beyond its length, for the work every frame takes.
 pub(crate) const FRAME_COST: u64 = 64;
+
+/// A source holding one handshake keeps it this long, so a burst of new sources is refused rather than evicted.
+const MIN_EVICT_AGE: Duration = Duration::from_millis(500);
 
 /// Which cap refused a new connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,7 +23,7 @@ pub(crate) enum Refused {
     Conns,
     /// Connections before Auth, from the address or in total.
     PreAuth,
-    /// TLS handshakes in progress, from the address or in total.
+    /// TLS handshakes in progress from the address, or in total with none to evict.
     Handshakes,
 }
 
@@ -37,11 +41,87 @@ struct State {
     /// Open connections per IPv6 /48.
     per_48: HashMap<IpAddr, u64>,
     pre_auth: u64,
-    handshakes: u64,
+    /// TLS handshakes in progress by id, so oldest first. At most `handshakes_total`.
+    handshakes: BTreeMap<u64, Handshake>,
+    next_id: u64,
+    evicted: u64,
+}
+
+#[derive(Debug)]
+struct Handshake {
+    key: IpAddr,
+    since: Instant,
+    /// Dropped with the entry, which wakes [`Slots::evicted`].
+    _stop: oneshot::Sender<()>,
 }
 
 fn slash_48(key: IpAddr) -> Option<IpAddr> {
     key.is_ipv6().then(|| limit::key_24_48(key))
+}
+
+impl State {
+    /// Frees handshake slot `id`. False if it was already freed.
+    fn end_handshake(&mut self, id: u64) -> bool {
+        let Some(handshake) = self.handshakes.remove(&id) else {
+            return false;
+        };
+        if let Some(count) = self.per_addr.get_mut(&handshake.key) {
+            count.handshakes = count.handshakes.saturating_sub(1);
+        }
+        true
+    }
+
+    /// Ends the oldest handshake of the IPv4 address or IPv6 /48 holding the most,
+    /// unless it holds only one and that is younger than [`MIN_EVICT_AGE`].
+    // Known limit: while every source holds one handshake younger than MIN_EVICT_AGE, a newcomer is still refused; raise --tls-handshakes-total if the metrics show refusals.
+    // The count is linear in the total and runs under the slot lock: keep running counts if the total goes above about 256.
+    fn evict(&mut self, now: Instant) -> bool {
+        let source = |h: &Handshake| slash_48(h.key).unwrap_or(h.key);
+        let mut held = HashMap::new();
+        for h in self.handshakes.values() {
+            *held.entry(source(h)).or_insert(0u64) += 1;
+        }
+        let most = held.values().copied().max();
+        let id = self
+            .handshakes
+            .iter()
+            .find(|(_, h)| held.get(&source(h)).copied() == most)
+            .filter(|(_, h)| {
+                most > Some(1) || now.saturating_duration_since(h.since) >= MIN_EVICT_AGE
+            })
+            .map(|(&id, _)| id);
+        // Its pre-Auth slot stays until its task drops the socket, which bounds open sockets.
+        let evicted = id.is_some_and(|id| self.end_handshake(id));
+        self.evicted += u64::from(evicted);
+        evicted
+    }
+
+    /// Gives back the pre-Auth slot, the connection slot, or both.
+    fn release(&mut self, key: IpAddr, pre_auth: bool, conn: bool) {
+        let Some(count) = self.per_addr.get_mut(&key) else {
+            return;
+        };
+        if pre_auth {
+            count.pre_auth = count.pre_auth.saturating_sub(1);
+            self.pre_auth = self.pre_auth.saturating_sub(1);
+        }
+        if !conn {
+            return;
+        }
+        count.conns = count.conns.saturating_sub(1);
+        if count.conns == 0 {
+            self.per_addr.remove(&key);
+        }
+        let Some(net) = slash_48(key) else {
+            return;
+        };
+        if let Some(conns) = self.per_48.get_mut(&net) {
+            *conns = conns.saturating_sub(1);
+            if *conns == 0 {
+                self.per_48.remove(&net);
+            }
+        }
+    }
 }
 
 /// The connection counts of SPEC §12.11. Every slot is released by dropping
@@ -75,8 +155,13 @@ impl Conns {
     }
 
     /// Takes a connection, a pre-Auth and a TLS handshake slot for a TCP
-    /// connection from `ip`, all three or none.
+    /// connection from `ip`, all three or none. When only the handshake total
+    /// is reached, another handshake may be evicted to make room.
     pub(crate) fn accept(self: &Arc<Self>, ip: IpAddr) -> Result<Slots, Refused> {
+        self.accept_at(ip, Instant::now())
+    }
+
+    fn accept_at(self: &Arc<Self>, ip: IpAddr, now: Instant) -> Result<Slots, Refused> {
         let key = limit::key_32_64(ip);
         let net = slash_48(key);
         let mut s = self.lock();
@@ -88,11 +173,21 @@ impl Conns {
         if have.pre_auth >= self.pre_auth_per_addr || s.pre_auth >= self.pre_auth_total {
             return Err(Refused::PreAuth);
         }
-        if have.handshakes >= self.handshakes_per_addr || s.handshakes >= self.handshakes_total {
+        if have.handshakes >= self.handshakes_per_addr
+            || (s.handshakes.len() as u64 >= self.handshakes_total && !s.evict(now))
+        {
             return Err(Refused::Handshakes);
         }
+        let (stop, stopped) = oneshot::channel();
+        let id = s.next_id;
+        s.next_id += 1;
+        let handshake = Handshake {
+            key,
+            since: now,
+            _stop: stop,
+        };
+        s.handshakes.insert(id, handshake);
         s.pre_auth += 1;
-        s.handshakes += 1;
         if let Some(net) = net {
             *s.per_48.entry(net).or_default() += 1;
         }
@@ -103,48 +198,21 @@ impl Conns {
         Ok(Slots {
             conns: Arc::clone(self),
             key,
+            id,
             pre_auth: true,
-            handshake: true,
+            stopped,
         })
     }
 
     /// Connections before Auth and TLS handshakes in progress, in total.
     pub(crate) fn in_progress(&self) -> (u64, u64) {
         let s = self.lock();
-        (s.pre_auth, s.handshakes)
+        (s.pre_auth, s.handshakes.len() as u64)
     }
 
-    fn release(&self, key: IpAddr, pre_auth: bool, handshake: bool, conn: bool) {
-        let mut s = self.lock();
-        let s = &mut *s;
-        let Some(count) = s.per_addr.get_mut(&key) else {
-            return;
-        };
-        if pre_auth {
-            count.pre_auth = count.pre_auth.saturating_sub(1);
-            s.pre_auth = s.pre_auth.saturating_sub(1);
-        }
-        if handshake {
-            count.handshakes = count.handshakes.saturating_sub(1);
-            s.handshakes = s.handshakes.saturating_sub(1);
-        }
-        if conn {
-            count.conns = count.conns.saturating_sub(1);
-        }
-        if count.conns == 0 {
-            s.per_addr.remove(&key);
-        }
-        if !conn {
-            return;
-        }
-        if let Some(net) = slash_48(key) {
-            if let Some(conns) = s.per_48.get_mut(&net) {
-                *conns = conns.saturating_sub(1);
-                if *conns == 0 {
-                    s.per_48.remove(&net);
-                }
-            }
-        }
+    /// TLS handshakes evicted to admit a newer connection.
+    pub(crate) fn evicted(&self) -> u64 {
+        self.lock().evicted
     }
 }
 
@@ -153,30 +221,35 @@ impl Conns {
 pub(crate) struct Slots {
     conns: Arc<Conns>,
     key: IpAddr,
+    id: u64,
     pre_auth: bool,
-    handshake: bool,
+    stopped: oneshot::Receiver<()>,
 }
 
 impl Slots {
-    /// The TLS handshake finished.
-    pub(crate) fn end_handshake(&mut self) {
-        if std::mem::take(&mut self.handshake) {
-            self.conns.release(self.key, false, true, false);
-        }
+    /// Resolves once the handshake slot is gone. Do not call after [`Slots::end_handshake`].
+    pub(crate) async fn evicted(&mut self) {
+        let _ = (&mut self.stopped).await;
+    }
+
+    /// The TLS handshake finished. False if the connection was evicted first.
+    pub(crate) fn end_handshake(&mut self) -> bool {
+        self.conns.lock().end_handshake(self.id)
     }
 
     /// The session passed Auth.
     pub(crate) fn end_pre_auth(&mut self) {
         if std::mem::take(&mut self.pre_auth) {
-            self.conns.release(self.key, true, false, false);
+            self.conns.lock().release(self.key, true, false);
         }
     }
 }
 
 impl Drop for Slots {
     fn drop(&mut self) {
-        self.conns
-            .release(self.key, self.pre_auth, self.handshake, true);
+        let mut s = self.conns.lock();
+        s.end_handshake(self.id);
+        s.release(self.key, self.pre_auth, true);
     }
 }
 
@@ -285,7 +358,8 @@ mod tests {
     #[test]
     fn totals() {
         let c = conns(Limits::default());
-        let hs: Vec<_> = (0..65).map(|i| c.accept(v4(i << 8))).collect();
+        let t0 = Instant::now();
+        let hs: Vec<_> = (0..65).map(|i| c.accept_at(v4(i << 8), t0)).collect();
         assert_eq!(hs.iter().filter(|r| r.is_ok()).count(), 64);
         assert_eq!(c.in_progress(), (64, 64));
         drop(hs);
@@ -304,6 +378,99 @@ mod tests {
         // Every slot came back and the map holds nothing.
         assert_eq!(c.in_progress(), (0, 0));
         assert!(c.lock().per_addr.is_empty());
+    }
+
+    #[test]
+    fn a_newcomer_gets_a_slot_when_few_addresses_hold_them_all() {
+        let c = conns(Limits::default());
+        let _held: Vec<_> = (0..64)
+            .map(|i| c.accept(v4((i / 4) << 8)).unwrap())
+            .collect();
+        assert!(c.accept(v4(0xc633_6407)).is_ok());
+    }
+
+    #[test]
+    fn one_handshake_per_source_is_evicted_only_once_old() {
+        let c = conns(Limits::default());
+        let t0 = Instant::now();
+        let mut held: Vec<_> = (0..64)
+            .map(|i| c.accept_at(v4(i << 8), t0).unwrap())
+            .collect();
+        let newcomer = v4(0xc633_6407);
+        let young = t0 + MIN_EVICT_AGE - Duration::from_millis(1);
+        assert_eq!(
+            c.accept_at(newcomer, young).err(),
+            Some(Refused::Handshakes)
+        );
+        assert_eq!(c.evicted(), 0);
+        assert!(c.accept_at(newcomer, t0 + MIN_EVICT_AGE).is_ok());
+        assert!(!held[0].end_handshake(), "the oldest went");
+        assert!(held[1].end_handshake());
+    }
+
+    #[test]
+    fn eviction_takes_the_oldest_of_the_source_holding_most() {
+        let c = conns(Limits::default());
+        let mut single = c.accept(v4(0xc633_6401)).unwrap();
+        // 63 handshakes from one /48, four per /64: one source for the choice.
+        let mut many: Vec<_> = (0..63)
+            .map(|i: u128| {
+                let ip = 0x2001_0db8_0001_u128 << 80 | (i / 4) << 64 | (i % 4);
+                c.accept(IpAddr::V6(Ipv6Addr::from(ip))).unwrap()
+            })
+            .collect();
+        let _newcomer = c.accept(v4(0xc633_6402)).unwrap();
+        assert_eq!(c.evicted(), 1);
+        assert!(single.end_handshake(), "older, but its source holds one");
+        assert!(!many[0].end_handshake());
+        assert!(many[1].end_handshake());
+    }
+
+    #[test]
+    fn young_handshakes_of_one_slash_48_are_one_source() {
+        let c = conns(Limits::default());
+        let t0 = Instant::now();
+        // One per /64, none old enough to be evicted as a lone source.
+        let _held: Vec<_> = (0..64)
+            .map(|i: u128| {
+                let ip = 0x2001_0db8_0001_u128 << 80 | i << 64;
+                c.accept_at(IpAddr::V6(Ipv6Addr::from(ip)), t0).unwrap()
+            })
+            .collect();
+        assert!(c.accept_at(v4(0xc633_6407), t0).is_ok());
+        assert_eq!(c.evicted(), 1);
+    }
+
+    #[test]
+    fn an_evicted_slot_is_freed_once() {
+        let c = conns(Limits {
+            tls_handshakes_total: 1,
+            ..Limits::default()
+        });
+        let t0 = Instant::now();
+        let mut first = c.accept_at(v4(1), t0).unwrap();
+        let second = c.accept_at(v4(2), t0 + MIN_EVICT_AGE).unwrap();
+        // The evicted connection holds its pre-Auth slot while its socket is open.
+        assert_eq!(c.in_progress(), (2, 1));
+        assert!(!first.end_handshake());
+        drop(first);
+        assert_eq!(c.in_progress(), (1, 1));
+        // Evicted and dropped without looking.
+        let third = c.accept_at(v4(2), t0 + 2 * MIN_EVICT_AGE).unwrap();
+        drop(second);
+        drop(third);
+        assert_eq!(c.in_progress(), (0, 0));
+        assert_eq!(c.evicted(), 2);
+        assert!(c.lock().per_addr.is_empty());
+    }
+
+    #[test]
+    fn a_handshake_total_of_zero_refuses() {
+        let c = conns(Limits {
+            tls_handshakes_total: 0,
+            ..Limits::default()
+        });
+        assert_eq!(c.accept(v4(1)).err(), Some(Refused::Handshakes));
     }
 
     #[test]
