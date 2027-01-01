@@ -12,6 +12,9 @@
 //! name_len u8 (1..=255) | name [name_len] (UTF-8) | size u64 | size bytes
 //! ```
 //!
+//! Neither side takes a name with a separator or control character, or one
+//! that starts with a dot.
+//!
 //! The receiver takes at most 8 files at once and refuses a header that takes
 //! more than 10 s or names more than `--max-size` bytes (1 GiB by default). It
 //! writes the bytes to a hidden `.file-send-*.part` file in `--dir` (the
@@ -178,7 +181,9 @@ async fn send(conn: &Connection, path: &Path) -> Result<u64> {
         .file_name()
         .and_then(|n| n.to_str())
         .and_then(|n| safe_name(n.as_bytes()))
-        .ok_or("the file name must be 1 to 255 bytes of UTF-8 without separators")?;
+        .ok_or(
+            "the file name must be 1 to 255 bytes of UTF-8, without separators or a leading dot",
+        )?;
     let mut file = File::open(path).await?;
     let size = file.metadata().await?.len();
     let mut header = vec![u8::try_from(name.len())?];
@@ -403,6 +408,8 @@ mod tests {
             assert_eq!(safe_name(bad), None, "{bad:?}");
         }
         assert_eq!(safe_name(b"report 2026.pdf"), Some("report 2026.pdf"));
-        assert_eq!(safe_name(b"..hidden"), Some("..hidden"));
+        for dotfile in [&b".hidden"[..], b".config", b"..hidden"] {
+            assert_eq!(safe_name(dotfile), None, "{dotfile:?}");
+        }
     }
 }
