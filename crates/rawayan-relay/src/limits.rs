@@ -9,6 +9,9 @@ use rawayan_p2p::limit::{self, Rate};
 
 use crate::Limits;
 
+/// Send rate tokens each Send costs beyond its length, for the work every frame takes.
+pub(crate) const FRAME_COST: u64 = 64;
+
 /// Which cap refused a new connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refused {

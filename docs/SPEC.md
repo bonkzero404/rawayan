@@ -632,7 +632,7 @@ rawayan-relay --key <file> --listen <ip:port> [--reflector-ports 3478,3479]
 | Reflector replies | 4 per second per NodeId, 64 per second per /24 or /48, 5000 per second in total |
 | DNS replies | 20 per second per /24 or /48, 2000 per second in total |
 | Discovery records | 100 000, 256 per publishing /24 or /64 |
-| Send rate per NodeId | 1 MiB/s, burst 128 KiB |
+| Send rate per NodeId | 1 MiB/s, burst 128 KiB; each Send costs its length plus 64 bytes |
 | Queued frames per destination | 32, newest dropped |
 | Queued bytes, whole relay | 256 MiB |
 | Read buffer per session | 2 KiB plus rustls' record buffer |
@@ -715,7 +715,7 @@ Each row is a requirement on the implementation: the risk, and the bound or chec
 | Relay connection flood | Per IPv4 address or IPv6 /64: 16 TCP connections, 8 before Auth, 4 TLS handshakes in progress. In total: 1024 before Auth, 64 TLS handshakes. 2 s to finish TLS, 5 s to Auth, 200 signature checks per second per /24 or /48 |
 | Limiter state grown by spoofed sources | Every prefix or NodeId limiter is a fixed table of 4096 keyed-hash token buckets; colliding keys share a bucket (§12.11) |
 | Oversized or malformed relay input | Upgrade request ≤ 4 KiB and 32 headers; WebSocket payload ≤ 1536, control ≤ 125, no 64-bit length, no fragments; wrong frame closes the session |
-| Relay forwarding flood or slow receiver | 1 MiB/s per NodeId; 32 queued frames per destination; 256 MiB queued in total; drop, never block the reader |
+| Relay forwarding flood or slow receiver | 1 MiB/s per NodeId, each Send charged its length plus 64 bytes; 32 queued frames per destination; 256 MiB queued in total; drop, never block the reader |
 | Session takeover flapping | Newest Auth wins, at most once per 10 s per NodeId |
 | PeerGone used to probe who is online | Sent only after a Send to an absent NodeId, at most once per second per sender |
 | Reflector used for reflection | Tag from the Ready key, checked in constant time; reply 51 bytes for a 68-byte request; 4 replies per second per NodeId, 64 per /24 or /48, 5000 per second in total |

@@ -24,7 +24,7 @@ use tokio_rustls::server::TlsStream;
 use zeroize::Zeroizing;
 
 use crate::Shared;
-use crate::limits::{Bucket, Refused, Slots};
+use crate::limits::{Bucket, FRAME_COST, Refused, Slots};
 use crate::reflector;
 
 const PING_INTERVAL: Duration = Duration::from_secs(30);
@@ -351,7 +351,7 @@ impl Relay {
         now: Instant,
     ) -> Forwarded {
         let m = &self.shared.metrics;
-        if !bucket.take(datagram.len() as u64, now) {
+        if !bucket.take((datagram.len() as u64).saturating_add(FRAME_COST), now) {
             m.dropped_rate.fetch_add(1, Relaxed);
             return Forwarded::Dropped;
         }
@@ -1551,9 +1551,28 @@ mod tests {
                 relay.forward(&id(1), &id(2), &[0; 1472], &mut bucket, t0) == Forwarded::Queued
             })
             .count();
-        // 128 KiB of burst holds 89 full datagrams.
-        assert_eq!(queued, 89);
-        assert_eq!(relay.shared.metrics.dropped_rate.load(Relaxed), 11);
+        // 128 KiB of burst holds 85 full datagrams of 1472 + 64 bytes.
+        assert_eq!(queued, 85);
+        assert_eq!(relay.shared.metrics.dropped_rate.load(Relaxed), 15);
+    }
+
+    #[test]
+    fn every_frame_costs_send_rate_beyond_its_length() {
+        let relay = relay_state("", Limits::default());
+        let t0 = Instant::now();
+        let rate = Rate {
+            per_sec: relay.shared.config.limits.send_rate,
+            burst: relay.shared.config.limits.send_burst,
+        };
+        let mut bucket = Bucket::new(rate, t0);
+        // NoSession comes after the rate check, so it counts the frames that passed it.
+        let passed = (0..200_000)
+            .filter(|_| {
+                relay.forward(&id(1), &id(2), &[0], &mut bucket, t0) == Forwarded::NoSession
+            })
+            .count();
+        // 128 KiB of burst over 1 byte of datagram plus 64 bytes per frame.
+        assert_eq!(passed, 2016);
     }
 
     #[test]
