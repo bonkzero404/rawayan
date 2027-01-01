@@ -40,6 +40,11 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ### Changed
 
 - A connection closes with `PROTOCOL_VIOLATION` when a packet number decodes above 2^62-1 (RFC 9000 §12.3).
+- A connection closes with `KEY_UPDATE_ERROR` when newer keys protect a lower packet number than older keys did (RFC 9001 §6.4), and it drops long-header packets whose source connection ID differs from the peer's first Initial (RFC 9000 §7.2).
+- A connection that runs out of packet numbers closes without sending (RFC 9000 §12.3).
+- A task waiting in `open_bi` or `open_uni` since 0-RTT wakes when the handshake brings a higher stream limit.
+- `rawayan-p2p` counts failed probes per peer and address instead of per address.
+- The `file-send` example refuses file names that start with a dot.
 - `rawayan-relay` counts each Send as its length plus 64 bytes of `--send-rate`, so a node sending 1200-byte datagrams at the default limit gets about 5% less goodput.
 - `rawayan-relay` limits one IPv6 /48 to 1024 TCP connections (`--conns-per-48`) and 64 connections before Auth (`--pre-auth-per-48`), and discovery records count per /48 instead of per /64. A relay that serves many nodes in one /48 may need to raise these and `--records-per-prefix`.
 - When `--tls-handshakes-total` is reached, `rawayan-relay` can end the oldest handshake of the source that holds the most to admit a new connection. The metric `rawayan_relay_handshakes_evicted` counts them.
