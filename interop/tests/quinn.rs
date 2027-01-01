@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::io::IoSliceMut;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use quinn_udp::{RecvMeta, UdpSocketState};
@@ -69,6 +70,10 @@ struct Rawayan {
     /// Losses applied to what this endpoint sends and receives, so either role emulates the runner's link.
     loss_out: Dropper,
     loss_in: Dropper,
+    /// Start a key update as soon as the last one allows it.
+    update_keys: bool,
+    key_phase: bool,
+    key_updates: u32,
 }
 
 impl Rawayan {
@@ -107,6 +112,9 @@ impl Rawayan {
             events: Vec::new(),
             loss_out: Dropper::default(),
             loss_in: Dropper::default(),
+            update_keys: false,
+            key_phase: false,
+            key_updates: 0,
         }
     }
 
@@ -198,6 +206,13 @@ impl Rawayan {
         for c in self.conns.values_mut() {
             if c.poll_timeout().is_some_and(|t| t <= now) {
                 c.handle_timeout(now);
+            }
+            if self.update_keys {
+                c.force_key_update(now);
+            }
+            if c.key_phase() != self.key_phase {
+                self.key_phase = c.key_phase();
+                self.key_updates += 1;
             }
         }
     }
@@ -1085,6 +1100,68 @@ fn rawayan_client_migrates_during_download_from_quinn() {
     }
     assert_ne!(q.addr(), first, "rawayan moved");
     assert!(back == pattern(len), "download differs");
+}
+
+/// quic-interop-runner `keyupdate` under loss: rawayan updates its keys all through its downloads.
+#[test]
+fn rawayan_client_updates_keys_during_downloads_from_quinn() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = quinn_file_server(&rt);
+    let mut q = Rawayan::new(None);
+    (q.loss_out, q.loss_in) = (Dropper::new(9, 2), Dropper::new(10, 2));
+    q.update_keys = true;
+    let (start, len) = (Instant::now(), 1 << 20);
+    let (h, c) =
+        q.ep.connect(start, rawayan_client_tls(), server, "localhost")
+            .unwrap();
+    q.conns.insert(h, c);
+    while q.key_updates < 5 {
+        let back = fetch(&mut q, len, start + Duration::from_secs(30));
+        assert!(back == pattern(len), "download differs");
+    }
+}
+
+/// The same with quinn updating the keys, as the client of a rawayan server.
+#[test]
+fn quinn_client_updates_keys_during_downloads_from_rawayan() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut q = Rawayan::new(Some(rawayan_server_tls()));
+    (q.loss_out, q.loss_in) = (Dropper::new(11, 2), Dropper::new(12, 2));
+    let server = q.addr();
+    let client = rt
+        .block_on(async { quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()) })
+        .unwrap();
+    let enough = Arc::new(AtomicBool::new(false));
+    let (stop, len) = (enough.clone(), 1 << 20);
+    let task = rt.spawn(async move {
+        let connecting = client.connect_with(quinn_client_cfg(), server, "localhost");
+        let conn = connecting.unwrap().await.unwrap();
+        while !stop.load(Ordering::Relaxed) {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send.write_all(&(len as u64).to_be_bytes()).await.unwrap();
+            send.finish().unwrap();
+            let mut back = Vec::with_capacity(len);
+            while let Some(chunk) = recv.read_chunk(usize::MAX, true).await.unwrap() {
+                back.extend_from_slice(&chunk.bytes);
+                conn.force_key_update();
+            }
+            assert!(back == pattern(len), "download differs");
+        }
+        conn.close(quinn::VarInt::from_u32(0), b"");
+    });
+    let (start, mut pending) = (Instant::now(), Pending::new());
+    while !task.is_finished() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "timed out after {} key updates; events: {:?}",
+            q.key_updates,
+            q.events
+        );
+        q.step();
+        serve(&mut q, &mut pending);
+        enough.store(q.key_updates >= 5, Ordering::Relaxed);
+    }
+    rt.block_on(task).unwrap();
 }
 
 /// RFC 9221 both ways: rawayan sends datagrams to a quinn server that echoes them.
