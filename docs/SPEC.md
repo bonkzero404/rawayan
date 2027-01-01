@@ -513,7 +513,7 @@ reply    type 0x0101 | length | cookie | transaction ID | attributes (XOR-MAPPED
 
 The core never learns that a path is relayed. Each relayed peer gets a virtual address, and QUIC treats it as one more `SocketAddr`.
 
-- Virtual addresses are `[fd72:6177:6179::<index>]:1`, inside the prefix `fd72:6177:6179::/96`, with a 32-bit `index` from a counter that is never reused during the endpoint's life. `rawayan-p2p` maps each index to `(relay, NodeId)` in a table of at most 1024 entries; an entry a connection uses is pinned, unpinned entries go least recently used first, and with every entry pinned a new source is dropped.
+- Virtual addresses are `[fd72:6177:6179::<index>]:1`, inside the prefix `fd72:6177:6179::/96`, with a 32-bit `index` from a counter that is never reused during the endpoint's life. `rawayan-p2p` maps each index to `(relay, NodeId)` in a table of at most 1024 entries; an entry a connection uses is pinned, unpinned entries go least recently used first, and with every entry pinned a new source is dropped. Only a dial, or a received Initial that passes the pre-filter (§12.3), adds an entry; any other datagram from a source without one is dropped. A connection whose entry was already evicted therefore ends without a stateless reset over the relay. Known limit: without an allowlist that fits the table, only the counter bounds the indexes used.
 - `rawayan::Endpoint::overlay()` returns an `Overlay` handle:
   - A `Transmit` whose destination is in the prefix is split into its GSO segments and each segment is pushed to a bounded queue of 256 datagrams that `Overlay::recv` drains. A full queue drops the datagram, and loss recovery resends it. ECN is not set on these segments.
   - `Overlay::inject(from, datagram)` queues a datagram (at most 256 waiting, the oldest dropped) that the driver hands to the core as if read from the socket, ECN unknown, counted in the 256-datagram read budget of each poll (§11).
@@ -558,8 +558,8 @@ Connect and upgrade flow:
 Each connection runs at most one probe round per 30 s, whether the peer's CANDIDATES, the 60 s retry or a local address change starts it. A list that arrives sooner waits until the 30 s have passed, and only the newest one is probed then.
 
 Probe budget, per `rawayan_p2p::Endpoint` and shared by all its connections:
-- At most 4 `probe_path` calls per second toward one destination /24 (IPv4) or /64 (IPv6) that has not yet answered, which is at most 20 PATH_CHALLENGE datagrams per second, since each call sends at most 5. A probe that would exceed it is skipped for that round. The limiter is a fixed table of 4096 token buckets (§12.11), so the total stays bounded however many connections name the same victim.
-- A candidate address whose probe failed twice backs off: no probe for 60 s, doubling on each further failure up to 30 min. The backoff table holds at most 1024 addresses, oldest dropped first. A response from the address clears its entry.
+- At most 4 `probe_path` calls per second toward one destination /24 (IPv4) or /64 (IPv6), counting every probe of an address that has not yet answered the peer (by NodeId) that names it. That is at most 20 PATH_CHALLENGE datagrams per second, since each call sends at most 5. A probe that would exceed it is skipped for that round. The limiter is a fixed table of 4096 token buckets (§12.11), so the total stays bounded however many connections and peers name the same victim.
+- A candidate address whose probe failed twice for one peer backs off for that peer: no probe for 60 s, doubling on each further failure up to 30 min. The backoff table holds at most 1024 (NodeId, address) pairs, oldest dropped first. A response from the address clears that peer's entry. One peer's failures do not stop another's probes; across peers the limiter alone bounds the probes.
 
 ### 12.8 Discovery
 
@@ -724,7 +724,7 @@ Each row is a requirement on the implementation: the risk, and the bound or chec
 | Relay path spoofed from the LAN | Socket datagrams with a source in `fd72:6177:6179::/96` dropped |
 | Overlay queues grow without bound | 256 datagrams each way, 64 diverted, 1024 virtual addresses with pinning; full means drop |
 | Peer names a victim as a candidate | At most 8 candidates, filtered (§12.7); probes unpadded until the address sends something; one probe round per 30 s per connection, 5 tries per candidate |
-| Many connections name the same victim | Endpoint-wide probe budget: 4 `probe_path` calls (20 datagrams) per second per destination /24 or /64 that has not answered, shared by all connections; a candidate that failed twice backs off from 60 s, doubling to 30 min (§12.7) |
+| Many connections name the same victim | Endpoint-wide probe budget: 4 `probe_path` calls (20 datagrams) per second per destination /24 or /64, shared by all connections and peers; only the peer an address has answered skips it. A candidate that failed twice backs off for that peer from 60 s, doubling to 30 min (§12.7) |
 | Peer redirects us to an address it does not hold | Path adopted only after a PATH_RESPONSE from the address the challenge went to and a padded 1200-byte round trip; then congestion controlled |
 | Client accepts packets from new addresses | Only datagrams of probing frames, only with `rawayan_p2p` negotiated, only after confirmation; answers stay within 3× and 4 pending responses (§10); peer-reflexive addresses go through the candidate filter before any probe |
 | Linking paths through a shared CID | Each path in the table uses its own peer CID; no CID goes to two addresses (RFC 9000 §9.5) |

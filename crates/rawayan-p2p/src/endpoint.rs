@@ -302,7 +302,8 @@ impl Endpoint {
     /// until the connection ends or its last handle is dropped.
     pub(crate) fn punch(&self, mut conn: Connection, client: bool) -> Connection {
         let i = &self.inner;
-        let agent = punch::start(&i.runtime, conn.conn.clone(), Arc::clone(&i.punch), client);
+        let (raw, peer) = (conn.conn.clone(), conn.node_id);
+        let agent = punch::start(&i.runtime, raw, peer, Arc::clone(&i.punch), client);
         conn._punch = Some(Arc::new(agent));
         conn
     }

@@ -2,8 +2,8 @@
 //!
 //! Each connection gets an agent task. The agents of one endpoint share a
 //! [`PunchShared`]: the gathered local candidates, the probe budget and the
-//! backoff table, so the probes toward one address stay bounded however many
-//! connections name it.
+//! backoff table, so the probes toward one destination stay bounded however
+//! many connections and peers name it.
 
 use std::collections::VecDeque;
 use std::future::pending;
@@ -18,6 +18,7 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{MissedTickBehavior, interval, sleep_until, timeout};
 
+use crate::id::NodeId;
 use crate::limit::{PrefixLimiter, Rate, key_24_64};
 use crate::relay_client::RelayClient;
 
@@ -39,7 +40,8 @@ const READY_WAIT: Duration = Duration::from_secs(10);
 /// How long a gathering waits for its STUN servers. A server that has not
 /// answered by then is skipped until the next gathering.
 const STUN_WAIT: Duration = Duration::from_secs(2);
-/// `probe_path` calls per destination /24 or /64 that has not answered.
+/// `probe_path` calls per destination /24 or /64, for probes of an address
+/// that has not answered the peer naming it.
 const PROBES: Rate = Rate {
     per_sec: 4,
     burst: 4,
@@ -297,14 +299,18 @@ fn embedded_v4(a: Ipv6Addr) -> Option<Ipv4Addr> {
 /// The endpoint-wide probe budget and backoff table.
 struct Budget {
     limiter: PrefixLimiter,
-    /// Addresses that validated a path; probes toward them skip the limiter.
-    answered: VecDeque<SocketAddr>,
+    /// Paths that validated; that peer's probes of that address skip the limiter.
+    answered: VecDeque<Named>,
     /// Oldest first; a new failure moves an entry to the back.
     backoff: VecDeque<Backoff>,
 }
 
+/// An address as one peer named it. Keyed by both, so one peer's failed probes
+/// or validated path change nothing for another peer's.
+type Named = (NodeId, SocketAddr);
+
 struct Backoff {
-    addr: SocketAddr,
+    named: Named,
     fails: u32,
     until: Option<Instant>,
 }
@@ -318,21 +324,22 @@ impl Budget {
         }
     }
 
-    /// Takes a probe toward `addr` from the budget, or says it must be skipped.
-    fn allow(&mut self, addr: SocketAddr, now: Instant) -> bool {
-        if (self.backoff.iter()).any(|b| b.addr == addr && b.until.is_some_and(|u| now < u)) {
+    /// Takes a probe of `named` from the budget, or says it must be skipped.
+    fn allow(&mut self, named: Named, now: Instant) -> bool {
+        if (self.backoff.iter()).any(|b| b.named == named && b.until.is_some_and(|u| now < u)) {
             return false;
         }
-        self.answered.contains(&addr) || self.limiter.allow(&key_24_64(addr.ip()), 1, now)
+        // Known limit: all peers share a prefix's probe budget; give each peer a share if direct paths fail because of it.
+        self.answered.contains(&named) || self.limiter.allow(&key_24_64(named.1.ip()), 1, now)
     }
 
-    fn failed(&mut self, addr: SocketAddr, now: Instant) {
-        let mut b = match self.backoff.iter().position(|b| b.addr == addr) {
+    fn failed(&mut self, named: Named, now: Instant) {
+        let mut b = match self.backoff.iter().position(|b| b.named == named) {
             Some(i) => self.backoff.remove(i),
             None => None,
         }
         .unwrap_or(Backoff {
-            addr,
+            named,
             fails: 0,
             until: None,
         });
@@ -348,13 +355,13 @@ impl Budget {
         self.backoff.push_back(b);
     }
 
-    fn answered(&mut self, addr: SocketAddr) {
-        self.backoff.retain(|b| b.addr != addr);
-        if !self.answered.contains(&addr) {
+    fn answered(&mut self, named: Named) {
+        self.backoff.retain(|b| b.named != named);
+        if !self.answered.contains(&named) {
             if self.answered.len() >= MAX_TRACKED {
                 self.answered.pop_front();
             }
-            self.answered.push_back(addr);
+            self.answered.push_back(named);
         }
     }
 }
@@ -397,14 +404,17 @@ impl Drop for Stop {
 pub(crate) fn start(
     runtime: &Handle,
     conn: rawayan::Connection,
+    peer: NodeId,
     shared: Arc<PunchShared>,
     client: bool,
 ) -> Stop {
-    Stop(runtime.spawn(Agent::new(conn, shared, client).run()))
+    Stop(runtime.spawn(Agent::new(conn, peer, shared, client).run()))
 }
 
 struct Agent {
     conn: rawayan::Connection,
+    /// The NodeId TLS proved for the other end.
+    peer: NodeId,
     shared: Arc<PunchShared>,
     client: bool,
     rounds: Rounds,
@@ -423,9 +433,15 @@ struct Agent {
 }
 
 impl Agent {
-    fn new(conn: rawayan::Connection, shared: Arc<PunchShared>, client: bool) -> Self {
+    fn new(
+        conn: rawayan::Connection,
+        peer: NodeId,
+        shared: Arc<PunchShared>,
+        client: bool,
+    ) -> Self {
         Self {
             conn,
+            peer,
             shared,
             client,
             rounds: Rounds::default(),
@@ -534,7 +550,7 @@ impl Agent {
                 self.probe(a, now);
             }
             PathEvent::Validated(a) if !Overlay::is_virtual(a) => {
-                self.shared.budget().answered(a);
+                self.shared.budget().answered((self.peer, a));
                 if !self.client || !self.on_relay() {
                     return;
                 }
@@ -546,7 +562,7 @@ impl Agent {
                 }
             }
             PathEvent::Failed(a) if !Overlay::is_virtual(a) => {
-                self.shared.budget().failed(a, now);
+                self.shared.budget().failed((self.peer, a), now);
             }
             PathEvent::Validated(_) | PathEvent::Failed(_) => {}
         }
@@ -592,7 +608,7 @@ impl Agent {
         {
             return false;
         }
-        let budget = self.shared.budget().allow(addr, now);
+        let budget = self.shared.budget().allow((self.peer, addr), now);
         if !budget || self.conn.probe_path(addr).is_err() {
             return false;
         }
@@ -741,11 +757,17 @@ mod tests {
         assert_eq!(got, [sa("203.0.113.7:443")]);
     }
 
+    fn node(i: u16) -> NodeId {
+        let mut seed = [9; 32];
+        seed[..2].copy_from_slice(&i.to_be_bytes());
+        SecretKey::from_bytes(&seed).node_id()
+    }
+
     #[test]
     fn two_failures_back_off_doubling_up_to_30_min() {
         let t0 = Instant::now();
         let mut b = Budget::new(t0);
-        let a = sa("203.0.113.7:5000");
+        let a = (node(1), sa("203.0.113.7:5000"));
         let at = |s: u64| t0 + Duration::from_secs(s);
         b.failed(a, t0);
         // One failure is not enough to back off.
@@ -765,22 +787,53 @@ mod tests {
         b.failed(a, at(2000));
         b.answered(a);
         assert!(b.allow(a, at(2000)));
-        // The table keeps the newest 1024 addresses.
+        // The table keeps the newest 1024 entries.
         for port in 0..2000u16 {
-            b.failed(SocketAddr::new([198, 51, 100, 1].into(), port), at(3000));
+            let addr = SocketAddr::new([198, 51, 100, 1].into(), port);
+            b.failed((node(1), addr), at(3000));
         }
         assert_eq!(b.backoff.len(), MAX_TRACKED);
-        assert_eq!(b.backoff.front().map(|e| e.addr.port()), Some(2000 - 1024));
+        assert_eq!(
+            b.backoff.front().map(|e| e.named.1.port()),
+            Some(2000 - 1024)
+        );
+    }
+
+    #[test]
+    fn a_peers_failures_and_paths_change_nothing_for_another_peer() {
+        let t0 = Instant::now();
+        let mut b = Budget::new(t0);
+        let addr = sa("203.0.113.7:5000");
+        let (p, q) = ((node(1), addr), (node(2), addr));
+        b.failed(p, t0);
+        b.failed(p, t0);
+        assert!(!b.allow(p, t0));
+        assert!(b.allow(q, t0));
+        // The address answers `q`. `p` stays backed off.
+        b.answered(q);
+        assert!(!b.allow(p, t0));
+        // Only `q` skips the limiter. Everyone else shares the /24 bucket.
+        let t1 = t0 + Duration::from_secs(2000);
+        let other = |i| (node(i), addr);
+        assert_eq!((10..60).filter(|&i| b.allow(other(i), t1)).count(), 4);
+        assert!((0..20).all(|_| b.allow(q, t1)));
     }
 
     #[test]
     fn budget_is_4_per_second_per_prefix_until_it_answers() {
         let t0 = Instant::now();
         let mut b = Budget::new(t0);
-        let host = |i: u8| SocketAddr::new([203, 0, 113, i].into(), 5000);
+        // A new peer each time: the bucket is shared by all of them.
+        let host = |i: u8| {
+            let addr = SocketAddr::new([203, 0, 113, i].into(), 5000);
+            (node(i.into()), addr)
+        };
         assert_eq!((1..=50).filter(|&i| b.allow(host(i), t0)).count(), 4);
         // Another /24 has its own bucket; two prefixes may share one, so try eight.
-        assert!((100..108).any(|c| b.allow(SocketAddr::new([198, 51, c, 1].into(), 5000), t0)));
+        assert!((100..108).any(|c| {
+            let addr = SocketAddr::new([198, 51, c, 1].into(), 5000);
+            b.allow((node(1), addr), t0)
+        }));
         // The bucket refills one probe per 250 ms.
         let ms = |n| t0 + Duration::from_millis(n);
         assert!(!b.allow(host(60), ms(200)));
@@ -851,17 +904,17 @@ mod tests {
         // Direct addresses from a discovery record go through the same filter.
         assert!(!strict.dialable(sa("127.0.0.1:5000")));
         assert!(strict.dialable(sa("203.0.113.7:5000")));
-        let mut agent = Agent::new(conn.clone(), strict, true);
+        let mut agent = Agent::new(conn.clone(), node(1), strict, true);
         agent.on_event(PathEvent::PeerReflexive(sa("127.0.0.9:40000")), now);
         agent.on_event(PathEvent::PeerReflexive(sa("[::1]:40000")), now);
         assert!(agent.probing.is_empty());
 
         // The same events with loopback allowed are probed, 8 at most per round.
         let lax = shared(&raw, true);
-        let mut agent = Agent::new(conn, lax, true);
+        let mut agent = Agent::new(conn, node(1), lax, true);
         for port in 40000..40010 {
             let a = SocketAddr::new([127, 0, 0, 9].into(), port);
-            agent.shared.budget().answered(a);
+            agent.shared.budget().answered((node(1), a));
             agent.on_event(PathEvent::PeerReflexive(a), now);
         }
         assert_eq!(agent.probing.len(), MAX_CANDIDATES);
@@ -990,16 +1043,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_failures_reported_to_agents_stop_the_next_probe() {
+    async fn two_failures_reported_to_agents_stop_that_peers_next_probe() {
         let (server, _router, raw) = server_and_raw_client().await;
         let silent = StdUdpSocket::bind("127.0.0.1:0").unwrap();
         silent.set_nonblocking(true).unwrap();
         let target = silent.local_addr().unwrap();
         let shared = shared(&raw, true);
         let mut agents = Vec::new();
-        for _ in 0..3 {
+        // Three connections of one peer and one of another.
+        for peer in [1, 1, 1, 2] {
             let conn = dial(&raw, &server).await;
-            agents.push(Agent::new(conn, Arc::clone(&shared), true));
+            agents.push(Agent::new(conn, node(peer), Arc::clone(&shared), true));
         }
         for agent in &mut agents[..2] {
             agent.on_event(PathEvent::PeerReflexive(target), Instant::now());
@@ -1027,5 +1081,8 @@ mod tests {
         );
         sleep(Duration::from_millis(500)).await;
         assert!(silent.recv(&mut buf).is_err());
+        // The other peer's probe of the same address still goes out.
+        agents[3].on_event(PathEvent::PeerReflexive(target), Instant::now());
+        assert_eq!(agents[3].probing.len(), 1);
     }
 }

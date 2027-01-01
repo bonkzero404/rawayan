@@ -1093,6 +1093,11 @@ async fn answering(
 /// drop it. The pre-filter drops a long-header Initial from a NodeId the
 /// allowlist refuses on an address no connection has pinned, which saves the
 /// handshake work. It is not the security check: the relay chooses `src`.
+///
+/// Only an Initial that passes adds an entry. Any other datagram from an unknown
+/// source is dropped.
+// Known limit: without an allowlist that fits the table, only the 32-bit counter bounds
+// the indexes used. Reuse indexes if that ever matters.
 fn admit(
     table: &mut VaddrTable,
     allow: Option<&Allowlist>,
@@ -1101,8 +1106,11 @@ fn admit(
 ) -> Option<SocketAddr> {
     // Long header form with packet type 0, an Initial in QUIC v1.
     let initial = datagram.first().is_some_and(|b| b & 0xb0 == 0x80);
+    if !initial {
+        return table.known(peer);
+    }
     let refused = |a: &Allowlist| !NodeId::from_bytes(&peer.1).is_ok_and(|id| a.allows(&id));
-    if initial && allow.is_some_and(refused) && !table.is_pinned(peer) {
+    if allow.is_some_and(refused) && !table.is_pinned(peer) {
         return None;
     }
     table.addr(peer)
@@ -1518,8 +1526,19 @@ mod tests {
         let (initial, handshake, short) = ([0xc3, 0, 0, 0, 1], [0xe3, 0, 0, 0, 1], [0x43, 1]);
         assert!(admit(&mut table, Some(&allow), (relay, a), &initial).is_some());
         assert_eq!(admit(&mut table, Some(&allow), (relay, b), &initial), None);
-        assert!(admit(&mut table, Some(&allow), (relay, b), &handshake).is_some());
-        let to = admit(&mut table, Some(&allow), (relay, b), &short).unwrap();
+        // Anything but an Initial from an unknown source adds no entry.
+        for datagram in [&handshake[..], &short, &[]] {
+            assert_eq!(admit(&mut table, Some(&allow), (relay, b), datagram), None);
+            assert_eq!(admit(&mut table, None, (relay, c), datagram), None);
+        }
+        assert_eq!(table.known((relay, b)), None);
+        assert_eq!(table.known((relay, c)), None);
+        // A dial adds the entry, and then the peer's replies find it.
+        let to = table.addr((relay, b)).unwrap();
+        for datagram in [&handshake[..], &short] {
+            let got = admit(&mut table, Some(&allow), (relay, b), datagram);
+            assert_eq!(got, Some(to));
+        }
         assert_eq!(admit(&mut table, Some(&allow), (relay, b), &initial), None);
         // A connection holding the address, such as one we dialed, gets the peer's Initials.
         assert!(table.pin(to));

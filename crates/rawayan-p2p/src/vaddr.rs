@@ -40,12 +40,18 @@ impl VaddrTable {
         self.entries.get(&index).map(|e| e.peer)
     }
 
+    /// The address `peer` already has, marking it used.
+    pub(crate) fn known(&mut self, peer: Peer) -> Option<SocketAddr> {
+        let index = *self.by_peer.get(&peer)?;
+        self.touch(index);
+        Some(Overlay::virtual_addr(index))
+    }
+
     /// The address for `peer`, added if new. `None` when the table is full of
     /// pinned entries or the counter has run out.
     pub(crate) fn addr(&mut self, peer: Peer) -> Option<SocketAddr> {
-        if let Some(&index) = self.by_peer.get(&peer) {
-            self.touch(index);
-            return Some(Overlay::virtual_addr(index));
+        if let Some(addr) = self.known(peer) {
+            return Some(addr);
         }
         if self.exhausted {
             return None;
